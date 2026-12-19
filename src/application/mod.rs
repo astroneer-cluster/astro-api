@@ -7,7 +7,7 @@ pub enum AccessDenied {
     Forbidden,
 }
 
-pub fn status_target<'a, T>(
+pub fn registered_target<'a, T>(
     registry: &'a BTreeMap<String, T>,
     caller: &Caller,
     server_id: &str,
