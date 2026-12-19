@@ -2,7 +2,9 @@ mod auth;
 mod checker;
 mod config;
 mod internal;
+mod kubernetes;
 mod provisioning;
+pub(crate) mod reservations;
 mod router;
 
 use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc};

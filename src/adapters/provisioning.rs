@@ -1,42 +1,23 @@
-use std::{fs, time::Duration};
-
-use reqwest::{Certificate, Client, Method, RequestBuilder, StatusCode, header, redirect::Policy};
+use reqwest::{Method, RequestBuilder, StatusCode, header};
 
 use crate::{
     application::provisioning::{CreateError, Registry, Unavailable},
     domain::provisioning::{GROUP_VERSION, NAMESPACE, Registration},
 };
 
-use super::{config::ProvisioningConfig, internal::read_json};
+use super::{config::ProvisioningConfig, internal::read_json, kubernetes::KubernetesClient};
 
-const ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 const MAX_REGISTRATION_BYTES: usize = 256 * 1024;
 
 pub(super) struct KubernetesRegistry {
-    client: Client,
+    client: KubernetesClient,
     pub template_revision: String,
 }
 
 impl KubernetesRegistry {
     pub(super) fn new(config: ProvisioningConfig) -> Result<Self, &'static str> {
-        let ca = fs::read(format!("{ACCOUNT}/ca.crt"))
-            .map_err(|_| "cannot read provisioning service account CA")?;
-        let roots = Certificate::from_pem_bundle(&ca)
-            .map_err(|_| "invalid provisioning service account CA")?;
-        if roots.is_empty() {
-            return Err("provisioning service account CA is empty");
-        }
-        let client = Client::builder()
-            .tls_certs_only(roots)
-            .https_only(true)
-            .no_proxy()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|_| "invalid provisioning Kubernetes client configuration")?;
         Ok(Self {
-            client,
+            client: KubernetesClient::in_cluster()?,
             template_revision: config.template_revision,
         })
     }
@@ -46,28 +27,18 @@ impl KubernetesRegistry {
         method: Method,
         name: Option<&str>,
     ) -> Result<RequestBuilder, Unavailable> {
-        let token = tokio::fs::read_to_string(format!("{ACCOUNT}/token"))
-            .await
-            .map_err(|_| Unavailable)?;
-        let token = token.trim();
-        if token.is_empty() {
-            return Err(Unavailable);
-        }
-        let mut url = format!(
-            "https://kubernetes.default.svc/apis/{GROUP_VERSION}/namespaces/{NAMESPACE}/astroneerservers"
-        );
+        let mut path = format!("/apis/{GROUP_VERSION}/namespaces/{NAMESPACE}/astroneerservers");
         if let Some(name) = name {
             if !crate::domain::valid_server_id(name) {
                 return Err(Unavailable);
             }
-            url.push('/');
-            url.push_str(name);
+            path.push('/');
+            path.push_str(name);
         }
-        Ok(self
-            .client
-            .request(method, url)
-            .bearer_auth(token)
-            .header(header::ACCEPT, "application/json"))
+        self.client
+            .request(method, &path)
+            .await
+            .map_err(|_| Unavailable)
     }
 }
 

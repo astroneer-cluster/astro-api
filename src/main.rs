@@ -1,9 +1,5 @@
 use std::{env, ffi::OsStr, path::Path, process::ExitCode};
 
-mod adapters;
-mod application;
-mod domain;
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -12,7 +8,7 @@ async fn main() -> ExitCode {
         (Some(flag), None) if flag == OsStr::new("--help") => help(),
         (Some(command), Some(flag)) if command == OsStr::new("serve") && flag == "--config" => {
             match (args.next(), args.next()) {
-                (Some(path), None) => match adapters::serve(Path::new(&path)).await {
+                (Some(path), None) => match astro_api::serve(Path::new(&path)).await {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
                         eprintln!("astro-api: {error}");
