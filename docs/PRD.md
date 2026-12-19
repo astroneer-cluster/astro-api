@@ -1,14 +1,16 @@
 # astro-api PRD
 
-## 목표
+## Goal
 
-운영자와 관리 UI가 하나의 HTTPS 주소에서 여러 서버를 관리할 수 있게 합니다. 공개 요청을 인증하고, 사용자에게 권한이 있는 서버의 내부 체커 API 또는 라우터 제어 API로 전달합니다.
+Give operators and management UIs one HTTPS address for provisioning and managing multiple servers. Authenticate public requests, authorize cluster-level provisioning, and forward per-server requests to the internal checker or router control API.
 
-| ID | 요구사항 | 수용 기준 |
+| ID | Requirement | Acceptance criteria |
 | --- | --- | --- |
-| A-1 | 사용자 인증과 서버별 권한을 확인합니다. | 미인증 요청은 `401`, 권한이 없는 요청은 `403`으로 처리합니다. 조회 권한과 관리 권한을 구분합니다. |
-| A-2 | `/api/{서버명}/…` 경로로 서버를 선택합니다. | `factory` 요청이 `second` 체커에 전달되지 않습니다. 경로에서 등록된 서버 ID만 사용합니다. |
-| A-3 | 서버 제어와 게임 내 관리 요청을 제공합니다. | 정지된 서버의 시작 요청은 체커 연결 없이 라우터 제어에 전달됩니다. 게임 명령의 기존 작업 ID를 조회할 수 있습니다. |
-| A-4 | 외부에 공개된 관리 진입점을 한 곳으로 유지합니다. | 외부 연결은 HTTPS 진입점으로 받고, 체커와 라우터 제어 API는 내부망에 둡니다. |
+| A-1 | Authenticate users and check per-server permissions. | Return `401` for unauthenticated requests and `403` when the user lacks permission. Handle read and management permissions separately. |
+| A-2 | Select servers using the `/api/{server}/…` path. | Requests for `factory` go to its own checker without reaching the `second` checker. Resolve only registered server IDs from the path. |
+| A-3 | Support server control and in-game management requests. | Requests to start a stopped server reach the router control API without a checker connection. An existing game command operation can be retrieved by ID. |
+| A-4 | Provide a single public management entry point. | Accept external connections at the HTTPS entry point and keep the checker and router control APIs on the internal network. |
+| A-5 | Provision a new game server from an authenticated request. | Only a caller with `servers:create` can create a server. One accepted request reserves a unique `8777/UDP` endpoint and provisions one StatefulSet with a game container, a checker container, and its own persistent world storage in `astro-servers`. |
+| A-6 | Track provisioning as a durable operation. | Operators can poll the accepted operation before a checker is available. Retries and concurrent API replicas use the same operation and resources. Success requires an installed UDP route and fresh local readiness. Report external game join verification independently. |
 
-이 요구사항은 구현 예정입니다. 첫 출시에서는 인증된 상태 조회와 시작·정지 작업부터 연결합니다.
+These requirements are planned. Establish authenticated status queries and start and stop operations before adding provisioning, which uses the same router lifecycle contract.

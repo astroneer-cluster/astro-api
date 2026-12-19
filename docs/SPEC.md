@@ -1,20 +1,74 @@
 # astro-api SPEC
 
-## 배포와 경로
+## Deployment and routes
 
-`astro-api` Pod는 `astro-router` 네임스페이스에 배치합니다. 사용자 요청은 HTTPS 인그레스를 거쳐 도달하고, 업스트림은 등록된 `server_id`별 내부 Service로 결정합니다.
+Deploy the `astro-api` Pod in the `astro-router` namespace. User requests arrive through the HTTPS ingress. Select the upstream internal Service for the registered `server_id`.
 
-| 외부 요청 | 내부 대상 | 권한 |
+| External request | Internal destination | Permission |
 | --- | --- | --- |
-| `GET /api/{server}/status` · `/players` · `/saves` | 해당 `astro-checker`의 읽기 API | 서버 조회 |
-| `POST /api/{server}/start` · `/stop` | `astro-router control`의 서버 수명주기 API | 서버 조작 |
-| `POST /api/{server}/actions` | 해당 `astro-checker`의 게임 명령 API | 서버 조작 |
-| `GET /api/{server}/operations/{id}` | 요청 소유 서비스의 작업 조회 | 서버 조회 및 작업 범위 확인 |
+| `POST /api/servers` | `astro-api` starts a provisioning operation through the Kubernetes API | Cluster-level `servers:create` |
+| `GET /api/{server}/status` · `/players` · `/saves` | The selected `astro-checker` read API | View the server |
+| `POST /api/{server}/start` · `/stop` | The `astro-router control` server lifecycle API | Operate the server |
+| `POST /api/{server}/actions` | The selected `astro-checker` game command API | Operate the server |
+| `GET /api/{server}/operations/{id}` | Operation lookup in `astro-api`, the router controller, or the checker | Verify operation scope and apply the owner's read permission |
 
-체커 작업과 수명주기 작업의 ID를 전달할 때 소유 서비스를 함께 식별할 수 있도록 공개 작업 참조 형식을 정의합니다. `Idempotency-Key`를 처리하거나 전달할 때 사용자, 서버, 요청 종류의 범위를 보존합니다. 요청 헤더의 임의 사용자·역할 주장으로 권한을 결정하지 않습니다. 브라우저 쿠키 인증을 사용하는 변경 요청에는 CSRF 검증을 적용합니다.
+Define a public operation reference format that identifies the owning service when returning checker and lifecycle operation IDs. Preserve the user, server, and request type scope when handling or forwarding `Idempotency-Key`. Use verified identity and role information to determine permissions and ignore arbitrary user or role claims in request headers. Apply CSRF validation to requests that change state when browser cookie authentication is used.
 
-미인증 `401`, 접근 거부 `403`, 등록되지 않은 서버나 작업 `404`, 업스트림 장애 `503`을 구분합니다. 대상 서버 ID, 허용 HTTP 메서드, 경로를 검증합니다. 업스트림 URL이나 Compose 경로를 요청 인자로 받지 않습니다. 내부 체커 호출의 신원과 권한도 검증하도록 구현합니다.
+Distinguish `401` for unauthenticated requests, `403` for denied access, `404` for unregistered servers or operations, and `503` for upstream failures. Validate the target server ID, allowed HTTP method, and path. Accept upstream URLs and Compose paths only from configuration. Verify the identity and permissions of internal checker callers as well.
 
-## 소스 경계와 검증
+## Dynamic server provisioning
 
-계획된 `domain`은 서버별 권한과 요청 대상을 정의하고, `application`이 인증 결과에서 업스트림 작업을 선택합니다. `adapters`의 Axum, 인증 연동과 내부 HTTP가 이를 연결합니다. 현재 크레이트는 CLI 진입점만 제공합니다. 통합 테스트에서는 모의 체커와 라우터로 서버 간 격리, 인증 실패, 경로 전달, 업스트림 시간 초과를 확인합니다.
+The K3s provisioning API accepts a JSON object containing only `server_id`. Use a lowercase DNS label of 1–40 characters that starts with a letter and ends with an alphanumeric character. Allow hyphens internally. The ID is immutable, cluster-unique across existing and dynamically provisioned servers, and excludes the reserved name `servers`. Require an `Idempotency-Key` of 1–128 visible ASCII characters with no spaces on every create request. Require CSRF validation when the caller authenticates with a browser session cookie.
+
+```http
+POST /api/servers
+Content-Type: application/json
+Idempotency-Key: create-factory-001
+
+{"server_id":"factory"}
+```
+
+Create the namespaced `AstroneerServer` record in `astro-servers` before returning an accepted operation. Store the initiating identity, the idempotency key fingerprint, the immutable request, the `api-<UUID>` operation ID, and the operation's status. Kubernetes enforces uniqueness by server ID. After a conflict or ambiguous API response, look up that record and compare the stored identity and request fingerprint. The same authenticated caller, server ID, and key with the same request replays the recorded operation. An existing server or operation owned by another request returns a generic conflict. Keep the idempotency and operation records for the lifetime of the server registration.
+
+| Create response | Meaning |
+| --- | --- |
+| `202 Accepted` | A new operation was recorded or a matching operation is still active. |
+| `200 OK` | A matching operation has reached `succeeded` or `failed`. |
+| `400 Bad Request` | Malformed JSON, unknown fields, an invalid server ID, or a missing or invalid idempotency key. |
+| `401 Unauthorized` · `403 Forbidden` | Authentication, create permission, or required CSRF validation failed. |
+| `409 Conflict` | The server ID already belongs to another request or an existing registration. |
+| `503 Service Unavailable` | A transient error prevented the API from confirming durable acceptance. Retry with the original key and payload. |
+
+The `202` and `200` create responses return the operation and use `Location: /api/{server}/operations/{id}`. For an `api-<UUID>` ID, authorize the lookup using the original creator's current `servers:create` permission or the caller's per-server view permission. Resolve the operation using both the server ID and operation ID. An operation belonging to a different server returns `404`. The authorized lookup returns `200` and the current operation even before the game Pod or checker Service exists.
+
+Include `server_id`, `operation_id`, `state`, and the current `stage` when available. Report `pending` when the request is durably accepted, `running` during reconciliation, and `succeeded` or `failed` when the operation ends. Include `endpoint` once reserved, with `ipv4` and the numeric `port` `8777`. Include `error.code` on failure and omit credentials and raw Kubernetes errors. Report external game join verification in `external_join`, which starts as `unverified`.
+
+```http
+HTTP/1.1 202 Accepted
+Content-Type: application/json
+Location: /api/factory/operations/api-550e8400-e29b-41d4-a716-446655440000
+
+{
+  "server_id": "factory",
+  "operation_id": "api-550e8400-e29b-41d4-a716-446655440000",
+  "state": "pending",
+  "external_join": "unverified"
+}
+```
+
+### Provisioning stages
+
+| Stage | Required result |
+| --- | --- |
+| `reserve_endpoint` | Reserve one preconfigured ingress IPv4 address on `8777/UDP` and its relay listener slot. The API updates the precreated `astro-route-reservations` ConfigMap using a `resourceVersion` check so concurrent replicas cannot assign the same slot twice. |
+| `prepare_resources` | Apply the approved cluster template for a StatefulSet at zero replicas, a headless Service, an internal game UDP Service, a checker ClusterIP Service, and per-server configuration and persistent storage. The StatefulSet template contains the game and checker containers. |
+| `install_route` | Wait for `GET /servers/{id}` on the router controller to report `route.state=installed` for the expected `route.revision`. The route maps the reserved relay slot to that server's game Service. |
+| `start_server` | Request `POST /servers/{id}/start` on the router controller with the installed `route_revision` in the JSON request and a stable idempotency key derived from the create operation. Poll the router operation and complete provisioning after the router confirms the expected route and fresh readiness from the current Pod's checker. |
+
+Run reconciliation outside the HTTP request. Persist progress in the server record and use stable resource names and ownership checks so API replicas can resume an interrupted operation safely. A bounded terminal failure preserves the registration, endpoint reservation, and any created volumes and resources for operator diagnosis. Public start or stop requests return `409` while provisioning is active. A failed provisioning operation requires operator recovery before the server enters normal lifecycle management. Deletion, slot release, and public provisioning retry are outside this contract.
+
+Bind the `astro-api` ServiceAccount in `astro-router` to a namespaced Role in `astro-servers`. Limit workload creation to the approved template through admission policy. Use cluster-managed configuration for images, ServiceAccounts, volumes, ports, namespaces, and Secret references. Do not expose those settings in the public request. The router controller owns changes to `statefulsets/scale` after initial resource creation. [Integrated provisioning contract](../../astroneeer-cluster/docs/SPEC.md#dynamic-server-provisioning)
+
+## Source boundaries and verification
+
+The planned `domain` defines permissions, request destinations, and provisioning stages. The `application` selects upstream operations using the authentication result and reconciles accepted provisioning requests. Axum, authentication, internal HTTP, and the Kubernetes client in `adapters` connect those layers. The current crate provides only a CLI entry point. Integration tests with mock checkers and routers will verify isolation between servers, authentication failures, route forwarding, and upstream timeouts. Provisioning tests must cover concurrent creation, replay after an ambiguous Kubernetes response, endpoint exhaustion, resume after API restart, and lookup without a checker. Verify in an isolated cluster that the API ServiceAccount can create only the approved resources and that the router controller scales the intended StatefulSet.
