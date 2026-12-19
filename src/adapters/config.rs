@@ -18,6 +18,7 @@ struct Config {
     listen: SocketAddr,
     checker_tls: TlsFiles,
     router_control: Option<RouterConfig>,
+    provisioning: Option<ProvisioningConfig>,
     servers: Vec<ServerConfig>,
     callers: Vec<CallerConfig>,
 }
@@ -67,12 +68,27 @@ struct CallerConfig {
     id: String,
     token_file: PathBuf,
     permissions: BTreeMap<String, Permission>,
+    #[serde(default)]
+    cluster_permissions: Vec<ClusterPermission>,
+}
+
+#[derive(Deserialize)]
+enum ClusterPermission {
+    #[serde(rename = "servers:create")]
+    CreateServer,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProvisioningConfig {
+    pub template_revision: String,
 }
 
 pub(super) struct Settings {
     pub(super) listen: SocketAddr,
     pub(super) checker_tls: TlsFiles,
     pub(super) router_control: Option<RouterSettings>,
+    pub(super) provisioning: Option<ProvisioningConfig>,
     pub(super) registry: BTreeMap<String, Url>,
     pub(super) credentials: Credentials,
 }
@@ -81,6 +97,13 @@ impl Settings {
     pub(super) fn load(path: &Path) -> Result<Self, &'static str> {
         let file = fs::read(path).map_err(|_| "cannot read configuration file")?;
         let config: Config = serde_json::from_slice(&file).map_err(|_| "invalid configuration")?;
+        let provisioning = config.provisioning;
+        if provisioning
+            .as_ref()
+            .is_some_and(|config| !valid_caller_id(&config.template_revision))
+        {
+            return Err("invalid provisioning template revision");
+        }
         if !config.checker_tls.absolute() {
             return Err("checker TLS paths must be absolute");
         }
@@ -109,6 +132,7 @@ impl Settings {
             id,
             token_file,
             permissions,
+            cluster_permissions,
         } in config.callers
         {
             if !valid_caller_id(&id) || !caller_ids.insert(id.clone()) {
@@ -117,20 +141,31 @@ impl Settings {
             if !token_file.is_absolute() {
                 return Err("caller token file path must be absolute");
             }
-            if permissions
-                .keys()
-                .any(|server| !registry.contains_key(server))
-            {
+            if permissions.keys().any(|server| {
+                !valid_server_id(server)
+                    || (provisioning.is_none() && !registry.contains_key(server))
+            }) {
                 return Err("caller grants reference an unknown server ID");
             }
             let token =
                 fs::read_to_string(token_file).map_err(|_| "cannot read caller token file")?;
-            credentials.insert(Caller { id, permissions }, &token)?;
+            let can_create = cluster_permissions
+                .iter()
+                .any(|permission| matches!(permission, ClusterPermission::CreateServer));
+            credentials.insert(
+                Caller {
+                    id,
+                    permissions,
+                    can_create,
+                },
+                &token,
+            )?;
         }
         Ok(Self {
             listen: config.listen,
             checker_tls: config.checker_tls,
             router_control,
+            provisioning,
             registry,
             credentials,
         })

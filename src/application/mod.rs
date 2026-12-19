@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+pub mod provisioning;
+
 use crate::domain::{Caller, Permission, valid_server_id};
 
 pub enum AccessDenied {

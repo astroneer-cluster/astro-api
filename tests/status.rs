@@ -118,6 +118,13 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .unwrap();
     let factory_status = format!("http://{api_address}/api/factory/status");
     let second_status = format!("http://{api_address}/api/second/status");
+    let disabled_intake = client
+        .post(format!("http://{api_address}/api/servers"))
+        .bearer_auth(OPERATOR_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled_intake.status(), StatusCode::NOT_FOUND);
     let response = client
         .get(&factory_status)
         .header("x-astro-actor", "operator")

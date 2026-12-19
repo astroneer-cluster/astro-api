@@ -42,6 +42,7 @@ docker run --rm astro-api:local --help
 | `GET /api/{server}/players` · `GET /api/{server}/saves` | The selected server's `astro-checker` | Implemented |
 | `POST /api/{server}/actions` · `GET /api/{server}/operations/{id}` | The selected server's `astro-checker` game command API | Implemented for checker actions |
 | `POST /api/{server}/start` · `POST /api/{server}/stop` | The `astro-router` server control API | Implemented when router control is configured |
+| `POST /api/servers` · `GET /api/{server}/operations/{id}` | Namespaced `AstroneerServer` registration | Optional intake, disabled in shipped deployments |
 
 ## Development documentation
 

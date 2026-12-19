@@ -2,6 +2,7 @@ mod auth;
 mod checker;
 mod config;
 mod internal;
+mod provisioning;
 mod router;
 
 use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc};
@@ -21,11 +22,13 @@ use serde_json::json;
 use tokio::{net::TcpListener, signal};
 
 use crate::{
-    application::{AccessDenied, registered_target},
+    application::{AccessDenied, provisioning as intake, registered_target},
     domain::{
         Caller, Permission,
         lifecycle::Action as LifecycleAction,
         management::{Action, OperationRef, public_reason},
+        provisioning::CreateRequest,
+        valid_server_id,
     },
 };
 
@@ -34,6 +37,7 @@ use self::{
     checker::{CheckerClient, CheckerError, MAX_ACTION_BYTES},
     config::Settings,
     internal::Scope,
+    provisioning::KubernetesRegistry,
     router::{RouterClient, RouterError},
 };
 
@@ -42,6 +46,7 @@ struct App {
     credentials: Credentials,
     checker: CheckerClient,
     router: Option<RouterClient>,
+    provisioning: Option<KubernetesRegistry>,
 }
 
 impl App {
@@ -58,7 +63,7 @@ impl App {
                 AccessDenied::Forbidden => ApiError::Forbidden,
             })?;
         Ok(Scope {
-            origin,
+            origin: origin.clone(),
             caller,
             permission,
             server_id: id,
@@ -67,6 +72,38 @@ impl App {
 
     fn router(&self) -> Result<&RouterClient, ApiError> {
         self.router.as_ref().ok_or(ApiError::Upstream)
+    }
+
+    async fn lifecycle_scope<'a>(
+        &'a self,
+        caller: &'a Caller,
+        id: &'a str,
+        required: Permission,
+    ) -> Result<Scope<'a>, ApiError> {
+        if self.registry.contains_key(id) {
+            return self.scope(caller, id);
+        }
+        let Some(registry) = self.provisioning.as_ref().filter(|_| valid_server_id(id)) else {
+            return Err(ApiError::NotFound);
+        };
+        let permission = *caller.permissions.get(id).ok_or(ApiError::NotFound)?;
+        let registered = intake::read(registry, id)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        intake::lifecycle_access(permission, required, &registered).map_err(
+            |error| match error {
+                intake::LifecycleError::Forbidden => ApiError::Forbidden,
+                intake::LifecycleError::Pending => ApiError::ProvisioningIncomplete,
+            },
+        )?;
+        let origin = Url::parse(&format!("https://{id}-checker.astro-servers.svc:8444"))
+            .map_err(|_| ApiError::Upstream)?;
+        Ok(Scope {
+            origin,
+            caller,
+            permission,
+            server_id: id,
+        })
     }
 }
 
@@ -77,8 +114,16 @@ pub async fn serve(config: &Path) -> Result<(), &'static str> {
         credentials: settings.credentials,
         checker: CheckerClient::new(settings.checker_tls)?,
         router: settings.router_control.map(RouterClient::new).transpose()?,
+        provisioning: settings
+            .provisioning
+            .map(KubernetesRegistry::new)
+            .transpose()?,
     });
     let routes = Router::new()
+        .route(
+            "/api/servers",
+            post(create_server).fallback(action_method_not_allowed),
+        )
         .route("/api/{server}/status", get(status).head(unsupported_method))
         .route(
             "/api/{server}/players",
@@ -209,11 +254,11 @@ async fn operation(
 ) -> Result<Response, ApiError> {
     let caller = app.identify(&headers)?;
     let AxumPath((server_id, operation_id)) = path.map_err(|_| ApiError::NotFound)?;
-    let scope = app
-        .scope(caller, &server_id)
-        .map_err(|_| ApiError::NotFound)?;
     match OperationRef::parse(&operation_id) {
         Some(OperationRef::Checker(checker_id)) => {
+            let scope = app
+                .scope(caller, &server_id)
+                .map_err(|_| ApiError::NotFound)?;
             let result = app.checker.operation(&scope, checker_id).await?;
             Ok(no_store(json!({
                 "server_id": server_id, "operation_id": operation_id, "state": result.state,
@@ -221,11 +266,73 @@ async fn operation(
                 "reason": result.reason.as_deref().filter(|reason| public_reason(reason)),
             })))
         }
-        Some(OperationRef::Router) => Ok(no_store(
-            app.router()?.operation(&scope, &operation_id).await?,
-        )),
-        Some(OperationRef::Api) | None => Err(ApiError::NotFound),
+        Some(OperationRef::Router) => {
+            let scope = app
+                .lifecycle_scope(caller, &server_id, Permission::View)
+                .await
+                .map_err(|error| match error {
+                    ApiError::Upstream => ApiError::Upstream,
+                    _ => ApiError::NotFound,
+                })?;
+            Ok(no_store(
+                app.router()?.operation(&scope, &operation_id).await?,
+            ))
+        }
+        Some(OperationRef::Api) if valid_server_id(&server_id) => {
+            let registry = app.provisioning.as_ref().ok_or(ApiError::NotFound)?;
+            Ok(no_store(
+                intake::lookup(registry, caller, &server_id, &operation_id).await?,
+            ))
+        }
+        _ => Err(ApiError::NotFound),
     }
+}
+
+async fn create_server(
+    State(app): State<Arc<App>>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let caller = app.identify(request.headers())?;
+    let registry = app.provisioning.as_ref().ok_or(ApiError::NotFound)?;
+    if !caller.can_create {
+        return Err(ApiError::Forbidden);
+    }
+    let key = idempotency_key(request.headers())?.to_owned();
+    let Json(request) = Json::<CreateRequest>::from_request(request, &())
+        .await
+        .map_err(|_| ApiError::InvalidCreateRequest)?;
+    if !valid_server_id(&request.server_id) {
+        return Err(ApiError::InvalidCreateRequest);
+    }
+    if app.registry.contains_key(&request.server_id) {
+        return Err(ApiError::ServerAlreadyRegistered);
+    }
+    let operation = intake::submit(
+        registry,
+        caller,
+        &request.server_id,
+        &key,
+        &registry.template_revision,
+    )
+    .await?;
+    let location = format!(
+        "/api/{}/operations/{}",
+        request.server_id, operation.operation_id
+    );
+    let status = if operation.state.active() {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        [
+            (header::LOCATION, location.as_str()),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Json(operation),
+    )
+        .into_response())
 }
 
 async fn start(
@@ -252,7 +359,9 @@ async fn transition(
 ) -> Result<Response, ApiError> {
     let caller = app.identify(request.headers())?;
     let AxumPath(id) = id.map_err(|_| ApiError::NotFound)?;
-    let scope = app.scope(caller, &id)?;
+    let scope = app
+        .lifecycle_scope(caller, &id, Permission::Operate)
+        .await?;
     if !matches!(scope.permission, Permission::Operate) {
         return Err(ApiError::Forbidden);
     }
@@ -317,6 +426,19 @@ enum ApiError {
     Conflict,
     InvalidLifecycle,
     LifecycleConflict,
+    InvalidCreateRequest,
+    ServerAlreadyRegistered,
+    ProvisioningIncomplete,
+}
+
+impl From<intake::IntakeError> for ApiError {
+    fn from(value: intake::IntakeError) -> Self {
+        match value {
+            intake::IntakeError::Conflict => Self::ServerAlreadyRegistered,
+            intake::IntakeError::NotFound => Self::NotFound,
+            intake::IntakeError::Unavailable => Self::Upstream,
+        }
+    }
 }
 
 impl From<RouterError> for ApiError {
@@ -356,6 +478,9 @@ impl IntoResponse for ApiError {
             Self::Conflict => (StatusCode::CONFLICT, "idempotency_conflict"),
             Self::InvalidLifecycle => (StatusCode::BAD_REQUEST, "invalid_lifecycle_request"),
             Self::LifecycleConflict => (StatusCode::CONFLICT, "lifecycle_conflict"),
+            Self::InvalidCreateRequest => (StatusCode::BAD_REQUEST, "invalid_create_request"),
+            Self::ServerAlreadyRegistered => (StatusCode::CONFLICT, "server_already_registered"),
+            Self::ProvisioningIncomplete => (StatusCode::CONFLICT, "provisioning_incomplete"),
         };
         let mut response = (
             status,

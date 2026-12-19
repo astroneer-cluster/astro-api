@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod lifecycle;
 pub mod management;
+pub mod provisioning;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +26,7 @@ impl Permission {
 pub struct Caller {
     pub id: String,
     pub permissions: BTreeMap<String, Permission>,
+    pub can_create: bool,
 }
 
 pub fn valid_server_id(id: &str) -> bool {
