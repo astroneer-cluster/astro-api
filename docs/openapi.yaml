@@ -3,10 +3,10 @@ info:
   title: Astro API
   version: 0.1.0-draft
   description: |
-    The server status route accepts operator-provisioned bearer credentials.
-    It selects an upstream from the registered server ID and configured destination.
-    Caller identity and grants come from the verified credential. Other management
-    routes are planned. If a future browser session uses cookies, state-changing
+    Checker management routes accept operator-provisioned bearer credentials.
+    They select an upstream from the registered server ID and configured destination.
+    Caller identity and grants come from the verified credential. Lifecycle and
+    provisioning routes are planned. If a future browser session uses cookies, state-changing
     requests require CSRF validation.
 
     When handled or forwarded, `Idempotency-Key` is scoped to the authenticated
@@ -138,9 +138,15 @@ paths:
       summary: List connected players
       operationId: listServerPlayers
       description: Requires per-server view permission. Reads the current session from the selected checker.
+      security:
+        - OperatorBearer: []
       responses:
         '200':
-          description: Players in the current session. The public response schema is open.
+          description: Players in the current session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Players'
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
@@ -157,9 +163,15 @@ paths:
       summary: List saves
       operationId: listServerSaves
       description: Requires per-server view permission. Reads the save list from the selected checker.
+      security:
+        - OperatorBearer: []
       responses:
         '200':
-          description: The server's saves. The public response schema is open.
+          description: The server's save list.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Saves'
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
@@ -225,26 +237,39 @@ paths:
       summary: Submit a game action
       operationId: submitServerAction
       description: |
-        Requires per-server checker management permission. Sends an allowlisted
-        game action to the selected checker. The public request, response, and
-        operation reference formats are open. These checker JSON inputs illustrate
-        the proposed action payloads for the public route.
-
-        | RCON command | Checker JSON input |
-        | --- | --- |
-        | `DSSaveGame` | `{"type":"save_world","name":"Backup"}`. The checker also accepts `{"type":"save_world"}`. |
-        | `DSNewGame` | `{"type":"create_world","name":"New World","mode":"standard"}` |
-        | `DSLoadGame` | `{"type":"load_world","name":"SAVE_1"}` |
-        | `DSKickPlayerGuid` | `{"type":"kick_player","player_id":"550e8400-e29b-41d4-a716-446655440000"}`. Use the GUID of a connected player. |
-        | `DSSetPlayerCategoryForPlayerName` | `{"type":"set_player_category","player_name":"Player Name","category":"whitelisted"}` |
-        | `DSSetDenyUnlisted` | `{"type":"set_whitelist","enabled":true}` |
-        | `DSServerShutdown` | `{"type":"shutdown_server"}` |
-
-        `shutdown_server` asks the game process to exit. Lifecycle stop controls
-        the workload through router control.
+        Requires the server's operate grant. The body is limited to 4096 bytes.
+        An identical replay with the same actor, server, and key retrieves the
+        existing operation. Use the returned Location to poll it. The
+        shutdown_server action asks the game process to exit. The planned stop
+        route controls the workload through router control.
+      security:
+        - OperatorBearer: []
+      parameters:
+        - $ref: '#/components/parameters/CreateIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Action'
       responses:
         '202':
-          $ref: '#/components/responses/OperationAccepted'
+          description: A new game action was accepted.
+          headers: &checkerLocation
+            Location:
+              description: Relative canonical public operation URL.
+              required: true
+              schema: {type: string, format: uri-reference}
+          content: &checkerSubmission
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckerSubmission'
+        '200':
+          description: The existing operation from an identical replay.
+          headers: *checkerLocation
+          content: *checkerSubmission
+        '400':
+          description: The action or idempotency key is invalid.
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
@@ -252,7 +277,9 @@ paths:
         '404':
           $ref: '#/components/responses/ServerNotFound'
         '409':
-          description: The request conflicts with an existing operation.
+          description: The request key already identifies a different action.
+        '413':
+          description: The action is larger than 4096 bytes.
         '503':
           $ref: '#/components/responses/UpstreamUnavailable'
   /api/{server}/operations/{id}:
@@ -261,37 +288,31 @@ paths:
       - name: id
         in: path
         required: true
-        description: |
-          The public operation identifier. Provisioning uses `api-<UUID>`.
-          The public formats for checker and router control IDs are open.
+        description: Owner-prefixed ID. Checker uses checker-<uuid>. The router and API owner routes are planned.
         schema:
           type: string
+          pattern: '^(checker|router|api)-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
     get:
       tags: [Operations]
       summary: Get an operation
       operationId: getServerOperation
       description: |
-        Resolve the operation using the server ID and operation ID, then apply the
-        owning service's read permission. For provisioning, allow the original
-        creator with current `servers:create` permission or a caller with per-server
-        view permission. Provisioning status is available before the checker starts.
+        Resolve one owner using the prefix and server. Checker operations require
+        current view permission and the submitting actor. The UUID must be in
+        canonical lowercase hyphenated form.
+      security:
+        - OperatorBearer: []
       responses:
         '200':
-          description: |
-            Current operation. An `api-<UUID>` operation returns the same JSON
-            `ProvisioningOperation` representation as `POST /api/servers`.
-            Public checker and lifecycle response schemas are open.
+          description: Current checker operation.
           content:
             application/json:
-              examples:
-                pendingProvisioning:
-                  $ref: '#/components/examples/PendingProvisioningOperation'
+              schema:
+                $ref: '#/components/schemas/CheckerOperation'
         '401':
           $ref: '#/components/responses/Unauthenticated'
-        '403':
-          $ref: '#/components/responses/ReadForbidden'
         '404':
-          description: The server or operation was not found, or the operation belongs to another server.
+          description: The reference is invalid, unavailable to this caller, or names an unimplemented owner.
         '503':
           $ref: '#/components/responses/UpstreamUnavailable'
 components:
@@ -347,6 +368,168 @@ components:
     LifecycleConflict:
       description: The request conflicts with the current server state. Initial provisioning must succeed before ordinary start or stop operations.
   schemas:
+    OnlinePlayer:
+      type: object
+      required: [id, name, category]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        category: {type: [string, 'null']}
+    Saves:
+      type: object
+      required: [active_save_name, game_list]
+      properties:
+        active_save_name: {type: [string, 'null']}
+        game_list:
+          type: array
+          items:
+            $ref: '#/components/schemas/Save'
+    Save:
+      type: object
+      required: [name, date, creative_mode, glitchwalkers_save, megatech_save]
+      properties:
+        name: {type: string}
+        date:
+          type: string
+          description: Save timestamp reported by the game.
+          example: '2026.12.19-10.10.00'
+        creative_mode: {type: [boolean, 'null']}
+        glitchwalkers_save: {type: [boolean, 'null']}
+        megatech_save: {type: [boolean, 'null']}
+    Action:
+      oneOf:
+        - $ref: '#/components/schemas/SaveWorld'
+        - $ref: '#/components/schemas/CreateWorld'
+        - $ref: '#/components/schemas/LoadWorld'
+        - $ref: '#/components/schemas/KickPlayer'
+        - $ref: '#/components/schemas/SetPlayerCategory'
+        - $ref: '#/components/schemas/SetWhitelist'
+        - $ref: '#/components/schemas/ShutdownServer'
+      discriminator:
+        propertyName: type
+        mapping:
+          save_world: '#/components/schemas/SaveWorld'
+          create_world: '#/components/schemas/CreateWorld'
+          load_world: '#/components/schemas/LoadWorld'
+          kick_player: '#/components/schemas/KickPlayer'
+          set_player_category: '#/components/schemas/SetPlayerCategory'
+          set_whitelist: '#/components/schemas/SetWhitelist'
+          shutdown_server: '#/components/schemas/ShutdownServer'
+    ActionType:
+      type: string
+      enum: [save_world, create_world, load_world, kick_player, set_player_category, set_whitelist, shutdown_server]
+    RconName:
+      type: string
+      minLength: 1
+      maxLength: 128
+      description: |
+        Maximum 128 UTF-8 bytes. Names may contain letters, digits, interior
+        spaces, underscores, hyphens, and periods.
+    SaveWorld:
+      type: object
+      description: Send DSSaveGame. Omit the name or pass null to save the active world.
+      additionalProperties: false
+      required: [type]
+      properties:
+        type: {type: string, const: save_world}
+        name:
+          anyOf:
+            - $ref: '#/components/schemas/RconName'
+            - type: 'null'
+    CreateWorld:
+      type: object
+      description: Send DSNewGame. The action can be queued even when the server build cannot complete world creation.
+      additionalProperties: false
+      required: [type, name]
+      properties:
+        type: {type: string, const: create_world}
+        name:
+          $ref: '#/components/schemas/RconName'
+        mode:
+          type: string
+          enum: [standard, glitchwalkers, megatech]
+          default: standard
+    LoadWorld:
+      type: object
+      description: Send DSLoadGame for an existing save.
+      additionalProperties: false
+      required: [type, name]
+      properties:
+        type: {type: string, const: load_world}
+        name:
+          $ref: '#/components/schemas/RconName'
+    KickPlayer:
+      type: object
+      description: Send DSKickPlayerGuid for a player confirmed to be connected.
+      additionalProperties: false
+      required: [type, player_id]
+      properties:
+        type: {type: string, const: kick_player}
+        player_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Za-z0-9-]+$'
+    SetPlayerCategory:
+      type: object
+      description: Send DSSetPlayerCategoryForPlayerName.
+      additionalProperties: false
+      required: [type, player_name, category]
+      properties:
+        type: {type: string, const: set_player_category}
+        player_name:
+          $ref: '#/components/schemas/RconName'
+        category:
+          type: string
+          enum: [unlisted, whitelisted, blacklisted, admin, pending, owner]
+    SetWhitelist:
+      type: object
+      description: Send DSSetDenyUnlisted.
+      additionalProperties: false
+      required: [type, enabled]
+      properties:
+        type: {type: string, const: set_whitelist}
+        enabled: {type: boolean}
+    ShutdownServer:
+      type: object
+      description: Send DSServerShutdown. The configured restart policy may start the game again.
+      additionalProperties: false
+      required: [type]
+      properties:
+        type: {type: string, const: shutdown_server}
+    OperationState:
+      type: string
+      enum: [queued, dispatching, sent, succeeded, failed, unknown, cancelled]
+      description: |
+        Queued work is waiting to start. Dispatching begins before command
+        delivery. Sent records the command write. The remaining states are
+        terminal. Unknown means delivery or outcome could not be verified.
+    Players:
+      type: array
+      items:
+        $ref: '#/components/schemas/OnlinePlayer'
+    CheckerSubmission:
+      type: object
+      required: [server_id, operation_id, state]
+      properties:
+        server_id: {type: string}
+        operation_id:
+          type: string
+          pattern: '^checker-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
+        state:
+          $ref: '#/components/schemas/OperationState'
+    CheckerOperation:
+      allOf:
+        - $ref: '#/components/schemas/CheckerSubmission'
+        - type: object
+          required: [action, reason, updated_at]
+          properties:
+            action:
+              $ref: '#/components/schemas/ActionType'
+            reason:
+              type: [string, 'null']
+              description: Known stable checker reason, when available.
+            updated_at: {type: string, format: date-time}
     StatusError:
       type: object
       required: [code]

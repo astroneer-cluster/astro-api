@@ -2,7 +2,7 @@
 
 A Rust API for managing Astroneer dedicated servers from one place. It is designed to authenticate administrative requests, check per-server permissions, and forward game status and commands to `astro-checker` and server start and stop requests to `astro-router`.
 
-The first release serves authenticated per-server status. Start the API on a private listener behind the HTTPS ingress and supply the registry, checker mTLS identity and operator token files described in the [SPEC](docs/SPEC.md#initial-status-service).
+The API serves authenticated per-server status, player and save reads, and game actions. Start it on a private listener behind the HTTPS ingress and supply the registry, checker mTLS identity and operator token files described in the [SPEC](docs/SPEC.md#initial-status-service).
 
 ```sh
 astro-api serve --config /etc/astro-api/config.json
@@ -10,7 +10,7 @@ astro-api serve --config /etc/astro-api/config.json
 
 ## Swagger API reference
 
-The [OpenAPI 3.1 document](docs/openapi.yaml) describes the status route and marks details that remain open on planned management routes. To render it locally, start Swagger Editor 5.
+The [OpenAPI 3.1 document](docs/openapi.yaml) describes the checker management routes and marks details that remain open on planned routes. To render it locally, start Swagger Editor 5.
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:80 docker.swagger.io/swaggerapi/swagger-editor:next-v5
@@ -39,7 +39,8 @@ docker run --rm astro-api:local --help
 | Example request | Internal destination | Availability |
 | --- | --- | --- |
 | `GET /api/{server}/status` | The selected server's `astro-checker` | Implemented |
-| `POST /api/{server}/actions` | The selected server's `astro-checker` game command API | Planned |
+| `GET /api/{server}/players` · `GET /api/{server}/saves` | The selected server's `astro-checker` | Implemented |
+| `POST /api/{server}/actions` · `GET /api/{server}/operations/{id}` | The selected server's `astro-checker` game command API | Implemented for checker actions |
 | `POST /api/{server}/start` · `POST /api/{server}/stop` | The `astro-router` server control API | Planned |
 
 ## Development documentation

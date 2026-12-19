@@ -11,6 +11,7 @@ use std::{
 
 use axum::{
     Json,
+    body::{Body, to_bytes},
     http::{StatusCode, header},
     response::IntoResponse,
 };
@@ -30,6 +31,7 @@ use tokio_rustls::{
 
 const VIEWER_TOKEN: &str = "viewer-fixture-token-00000000000000001";
 const OPERATOR_TOKEN: &str = "operator-fixture-token-00000000000001";
+const OPERATION_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
 
 #[tokio::test]
 async fn authenticates_and_routes_status_to_only_the_registered_checker() {
@@ -168,6 +170,125 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .unwrap();
     assert_status(response, "second").await;
 
+    let factory_api = format!("http://{api_address}/api/factory");
+    let second_api = format!("http://{api_address}/api/second");
+    let players = client
+        .get(format!("{factory_api}/players"))
+        .bearer_auth(VIEWER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(players.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(players).await,
+        json!([{ "id":"player-1", "name":"Player", "category":null }])
+    );
+    let saves = client
+        .get(format!("{factory_api}/saves"))
+        .bearer_auth(VIEWER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saves.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(saves).await,
+        json!({"active_save_name":"World", "game_list":[]})
+    );
+
+    let valid_action = r#"{"type":"save_world","name":"Backup"}"#;
+    let second_actions = format!("{second_api}/actions");
+    let submission = |body: &'static str, key: &'static str| {
+        client
+            .post(&second_actions)
+            .bearer_auth(OPERATOR_TOKEN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("idempotency-key", key)
+            .body(body)
+    };
+    let denied = client
+        .post(format!("{factory_api}/actions"))
+        .bearer_auth(VIEWER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let invalid = submission(
+        r#"{"type":"raw_command","command":"invalid"}"#,
+        "save-request",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let missing_key = client
+        .post(&second_actions)
+        .bearer_auth(OPERATOR_TOKEN)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(valid_action)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_key.status(), StatusCode::BAD_REQUEST);
+    let oversized = submission(valid_action, "save-request")
+        .body(" ".repeat(4097))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let public_id = format!("checker-{OPERATION_UUID}");
+    let public_path = format!("/api/second/operations/{public_id}");
+    for code in [StatusCode::ACCEPTED, StatusCode::OK] {
+        let response = submission(valid_action, "save-request")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), code);
+        assert_eq!(response.headers()[header::LOCATION], public_path.as_str());
+        assert_eq!(
+            json_body(response).await,
+            json!({"server_id":"second", "operation_id":public_id, "state":"queued"})
+        );
+    }
+    let conflict = submission(
+        r#"{"type":"save_world","name":"Other Backup"}"#,
+        "save-request",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let response = client
+        .get(format!("http://{api_address}{public_path}"))
+        .bearer_auth(OPERATOR_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await,
+        json!({"server_id":"second", "operation_id":public_id, "state":"succeeded", "action":"save_world", "updated_at":"2026-12-19T00:00:00Z", "reason":null})
+    );
+    let second_count = second.requests.load(Ordering::Relaxed);
+    for path in [
+        public_path,
+        format!("/api/second/operations/router-{OPERATION_UUID}"),
+    ] {
+        let token = if path.contains("/checker-") {
+            VIEWER_TOKEN
+        } else {
+            OPERATOR_TOKEN
+        };
+        let response = client
+            .get(format!("http://{api_address}{path}"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(second.requests.load(Ordering::Relaxed), second_count);
+
     for reply in [
         Reply::WrongServer,
         Reply::MissingLocalTimestamp,
@@ -216,6 +337,10 @@ async fn assert_status(response: reqwest::Response, id: &str) {
     assert_eq!(response.headers()["cache-control"], "no-store");
     let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
     assert_eq!(body, status_body(id));
+}
+
+async fn json_body(response: reqwest::Response) -> Value {
+    serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
 }
 
 fn status_body(id: &str) -> Value {
@@ -290,6 +415,7 @@ async fn mock_checker(
     let origin = format!("https://{}", listener.local_addr().unwrap());
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
+    let submissions = Arc::new(AtomicUsize::new(0));
     let (reply, replies) = watch::channel(Reply::Status);
     let server = tokio::spawn(async move {
         loop {
@@ -299,18 +425,20 @@ async fn mock_checker(
             };
             let count = count.clone();
             let replies = replies.clone();
+            let submissions = submissions.clone();
             let service = service_fn(move |request: Request<Incoming>| {
                 count.fetch_add(1, Ordering::Relaxed);
                 let headers = request.headers();
-                let valid = request.uri() == "/status"
+                let valid = request.uri().query().is_none()
                     && !headers.contains_key("authorization")
                     && single_value(headers, "x-astro-actor", actor)
                     && single_value(headers, "x-astro-permission", permission)
                     && single_value(headers, "x-astro-server-id", id);
                 let reply = *replies.borrow();
+                let submissions = submissions.clone();
                 async move {
                     let response = if valid {
-                        mock_response(id, reply).await
+                        mock_request(id, reply, request, &submissions).await
                     } else {
                         StatusCode::FORBIDDEN.into_response()
                     };
@@ -328,6 +456,32 @@ async fn mock_checker(
         requests,
         reply,
         server,
+    }
+}
+
+async fn mock_request(
+    id: &str,
+    reply: Reply,
+    request: Request<Incoming>,
+    submissions: &AtomicUsize,
+) -> axum::response::Response {
+    match (request.method().as_str(), request.uri().path()) {
+        ("GET", "/status") => mock_response(id, reply).await,
+        ("GET", "/players") => Json(json!([{ "id":"player-1", "name":"Player", "category":null, "extra":"discard" }])).into_response(),
+        ("GET", "/saves") => Json(json!({"active_save_name":"World", "game_list":[]})).into_response(),
+        ("POST", "/actions") if id == "second" && single_value(request.headers(), "idempotency-key", "save-request") => {
+            let body = to_bytes(Body::new(request.into_body()), 4096).await.unwrap();
+            let action: Value = serde_json::from_slice(&body).unwrap();
+            if action == json!({"type":"save_world","name":"Other Backup"}) {
+                return (StatusCode::CONFLICT, Json(json!({"code":"idempotency_conflict"}))).into_response();
+            }
+            assert_eq!(action, json!({"type":"save_world","name":"Backup"}));
+            let code = if submissions.fetch_add(1, Ordering::Relaxed) == 0 { StatusCode::ACCEPTED } else { StatusCode::OK };
+            (code, [(header::LOCATION, "https://ignored.invalid/operations/opaque")], Json(json!({"operation_id":OPERATION_UUID, "state":"queued", "status_url":"ignored"}))).into_response()
+        }
+        ("GET", path) if id == "second" && path == format!("/operations/{OPERATION_UUID}") =>
+            Json(json!({"operation_id":OPERATION_UUID, "state":"succeeded", "action":"save_world", "reason":"internal-error details", "updated_at":"2026-12-19T00:00:00Z"})).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
 

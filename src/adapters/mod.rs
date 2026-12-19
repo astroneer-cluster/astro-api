@@ -6,23 +6,57 @@ use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc};
 
 use axum::{
     Json, Router,
-    extract::{Path as AxumPath, State, rejection::PathRejection},
+    extract::{
+        DefaultBodyLimit, FromRequest, Path as AxumPath, Request, State, rejection::PathRejection,
+    },
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use reqwest::Url;
 use serde_json::json;
 use tokio::{net::TcpListener, signal};
 
-use crate::application::{AccessDenied, status_target};
+use crate::{
+    application::{AccessDenied, registered_target},
+    domain::{
+        Caller, Permission,
+        management::{Action, OperationRef, public_reason},
+    },
+};
 
-use self::{auth::Credentials, checker::CheckerClient, config::Settings};
+use self::{
+    auth::Credentials,
+    checker::{CheckerClient, CheckerError, MAX_ACTION_BYTES, Scope},
+    config::Settings,
+};
 
 struct App {
     registry: BTreeMap<String, Url>,
     credentials: Credentials,
     checker: CheckerClient,
+}
+
+impl App {
+    fn identify(&self, headers: &HeaderMap) -> Result<&Caller, ApiError> {
+        self.credentials
+            .authenticate(headers)
+            .ok_or(ApiError::Unauthenticated)
+    }
+
+    fn scope<'a>(&'a self, caller: &'a Caller, id: &'a str) -> Result<Scope<'a>, ApiError> {
+        let (origin, permission) =
+            registered_target(&self.registry, caller, id).map_err(|error| match error {
+                AccessDenied::UnknownServer => ApiError::NotFound,
+                AccessDenied::Forbidden => ApiError::Forbidden,
+            })?;
+        Ok(Scope {
+            origin,
+            caller,
+            permission,
+            server_id: id,
+        })
+    }
 }
 
 pub async fn serve(config: &Path) -> Result<(), &'static str> {
@@ -34,8 +68,22 @@ pub async fn serve(config: &Path) -> Result<(), &'static str> {
     });
     let routes = Router::new()
         .route("/api/{server}/status", get(status).head(unsupported_method))
+        .route(
+            "/api/{server}/players",
+            get(players).head(unsupported_method),
+        )
+        .route("/api/{server}/saves", get(saves).head(unsupported_method))
+        .route(
+            "/api/{server}/actions",
+            post(action).fallback(action_method_not_allowed),
+        )
+        .route(
+            "/api/{server}/operations/{id}",
+            get(operation).head(unsupported_method),
+        )
         .fallback(not_found)
         .method_not_allowed_fallback(unsupported_method)
+        .layer(DefaultBodyLimit::max(MAX_ACTION_BYTES))
         .with_state(app);
     let listener = TcpListener::bind(settings.listen)
         .await
@@ -68,22 +116,110 @@ async fn status(
     id: Result<AxumPath<String>, PathRejection>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let caller = app
-        .credentials
-        .authenticate(&headers)
-        .ok_or(ApiError::Unauthenticated)?;
+    let caller = app.identify(&headers)?;
     let AxumPath(id) = id.map_err(|_| ApiError::NotFound)?;
-    let (url, permission) =
-        status_target(&app.registry, caller, &id).map_err(|error| match error {
-            AccessDenied::UnknownServer => ApiError::NotFound,
-            AccessDenied::Forbidden => ApiError::Forbidden,
-        })?;
-    let status = app
-        .checker
-        .status(url, caller, permission, &id)
+    Ok(no_store(
+        app.checker.status(&app.scope(caller, &id)?).await?,
+    ))
+}
+
+async fn players(
+    State(app): State<Arc<App>>,
+    id: Result<AxumPath<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let caller = app.identify(&headers)?;
+    let AxumPath(id) = id.map_err(|_| ApiError::NotFound)?;
+    Ok(no_store(
+        app.checker.players(&app.scope(caller, &id)?).await?,
+    ))
+}
+
+async fn saves(
+    State(app): State<Arc<App>>,
+    id: Result<AxumPath<String>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let caller = app.identify(&headers)?;
+    let AxumPath(id) = id.map_err(|_| ApiError::NotFound)?;
+    Ok(no_store(app.checker.saves(&app.scope(caller, &id)?).await?))
+}
+
+async fn action(
+    State(app): State<Arc<App>>,
+    id: Result<AxumPath<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let caller = app.identify(request.headers())?;
+    let AxumPath(id) = id.map_err(|_| ApiError::NotFound)?;
+    let scope = app.scope(caller, &id)?;
+    if !matches!(scope.permission, Permission::Operate) {
+        return Err(ApiError::Forbidden);
+    }
+    let key = idempotency_key(request.headers())?.to_owned();
+    let Json(action) = Json::<Action>::from_request(request, &())
         .await
-        .ok_or(ApiError::Upstream)?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response())
+        .map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                ApiError::PayloadTooLarge
+            } else {
+                ApiError::InvalidAction
+            }
+        })?;
+    let (status, submission) = app.checker.action(&scope, &key, action).await?;
+    let operation_id = format!("checker-{}", submission.operation_id);
+    let location = format!("/api/{id}/operations/{operation_id}");
+    Ok((
+        status,
+        [
+            (header::LOCATION, location.as_str()),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Json(json!({
+            "server_id": id, "operation_id": operation_id, "state": submission.state,
+        })),
+    )
+        .into_response())
+}
+
+async fn operation(
+    State(app): State<Arc<App>>,
+    path: Result<AxumPath<(String, String)>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let caller = app.identify(&headers)?;
+    let AxumPath((server_id, operation_id)) = path.map_err(|_| ApiError::NotFound)?;
+    let scope = app
+        .scope(caller, &server_id)
+        .map_err(|_| ApiError::NotFound)?;
+    let Some(OperationRef::Checker(checker_id)) = OperationRef::parse(&operation_id) else {
+        return Err(ApiError::NotFound);
+    };
+    let result = app.checker.operation(&scope, checker_id).await?;
+    Ok(no_store(json!({
+        "server_id": server_id, "operation_id": operation_id, "state": result.state,
+        "action": result.action, "updated_at": result.updated_at,
+        "reason": result.reason.as_deref().filter(|reason| public_reason(reason)),
+    })))
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Result<&str, ApiError> {
+    let mut values = headers.get_all("idempotency-key").iter();
+    let key = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .ok_or(ApiError::InvalidKey)?;
+    if values.next().is_some()
+        || !(1..=128).contains(&key.len())
+        || !key.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(ApiError::InvalidKey);
+    }
+    Ok(key)
+}
+
+fn no_store<T: serde::Serialize>(body: T) -> Response {
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 async fn not_found() -> ApiError {
@@ -91,15 +227,35 @@ async fn not_found() -> ApiError {
 }
 
 async fn unsupported_method() -> ApiError {
-    ApiError::MethodNotAllowed
+    ApiError::MethodNotAllowed("GET")
+}
+
+async fn action_method_not_allowed() -> ApiError {
+    ApiError::MethodNotAllowed("POST")
 }
 
 enum ApiError {
     Unauthenticated,
     Forbidden,
     NotFound,
-    MethodNotAllowed,
+    MethodNotAllowed(&'static str),
     Upstream,
+    InvalidKey,
+    InvalidAction,
+    PayloadTooLarge,
+    Conflict,
+}
+
+impl From<CheckerError> for ApiError {
+    fn from(error: CheckerError) -> Self {
+        match error {
+            CheckerError::InvalidAction => Self::InvalidAction,
+            CheckerError::PayloadTooLarge => Self::PayloadTooLarge,
+            CheckerError::Conflict => Self::Conflict,
+            CheckerError::NotFound => Self::NotFound,
+            CheckerError::Unavailable => Self::Upstream,
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -108,8 +264,12 @@ impl IntoResponse for ApiError {
             Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
-            Self::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+            Self::MethodNotAllowed(_) => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
             Self::Upstream => (StatusCode::SERVICE_UNAVAILABLE, "upstream_unavailable"),
+            Self::InvalidKey => (StatusCode::BAD_REQUEST, "invalid_idempotency_key"),
+            Self::InvalidAction => (StatusCode::BAD_REQUEST, "invalid_action"),
+            Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "action_too_large"),
+            Self::Conflict => (StatusCode::CONFLICT, "idempotency_conflict"),
         };
         let mut response = (
             status,
@@ -122,10 +282,10 @@ impl IntoResponse for ApiError {
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
-        if status == StatusCode::METHOD_NOT_ALLOWED {
+        if let Self::MethodNotAllowed(allowed) = self {
             response
                 .headers_mut()
-                .insert(header::ALLOW, HeaderValue::from_static("GET"));
+                .insert(header::ALLOW, HeaderValue::from_static(allowed));
         }
         response
     }

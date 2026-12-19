@@ -71,10 +71,7 @@ impl Settings {
             if !valid_server_id(&id) {
                 return Err("invalid registered server ID");
             }
-            if registry
-                .insert(id, checker_status_url(&checker_url)?)
-                .is_some()
-            {
+            if registry.insert(id, checker_origin(&checker_url)?).is_some() {
                 return Err("duplicate registered server ID");
             }
         }
@@ -111,8 +108,8 @@ impl Settings {
     }
 }
 
-fn checker_status_url(value: &str) -> Result<Url, &'static str> {
-    let mut url = Url::parse(value).map_err(|_| "invalid checker URL")?;
+fn checker_origin(value: &str) -> Result<Url, &'static str> {
+    let url = Url::parse(value).map_err(|_| "invalid checker URL")?;
     if url.scheme() != "https"
         || url.host().is_none()
         || !url.username().is_empty()
@@ -123,6 +120,5 @@ fn checker_status_url(value: &str) -> Result<Url, &'static str> {
     {
         return Err("checker URL must be an HTTPS origin");
     }
-    url.set_path("/status");
     Ok(url)
 }
