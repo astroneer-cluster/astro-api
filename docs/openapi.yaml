@@ -1,0 +1,413 @@
+openapi: 3.1.0
+info:
+  title: Astro API (planned)
+  version: 0.1.0-draft
+  description: |
+    Draft contract for the public Astroneer management API. The current `astro-api`
+    binary provides a CLI scaffold. This document describes planned HTTPS endpoints.
+
+    Every request requires a verified caller identity. The public authentication
+    mechanism and credential names are open. If a browser session cookie is used,
+    state-changing requests require CSRF validation. Identity and roles come from
+    verified authentication. The service resolves the upstream from the registered
+    server ID and configured destinations.
+
+    When handled or forwarded, `Idempotency-Key` is scoped to the authenticated
+    caller, server, and request type. The create route defines its header rules
+    explicitly. Public lifecycle and action header requirements and replay response
+    formats remain open. A new asynchronous operation returns `202` with a reference
+    the caller can use to look it up. A matching retry returns the existing operation.
+servers:
+  - url: https://astro-api.example.invalid
+    description: Placeholder for the HTTPS ingress.
+tags:
+  - name: Provisioning
+  - name: Server reads
+  - name: Lifecycle
+  - name: RCON actions
+  - name: Operations
+paths:
+  /api/servers:
+    post:
+      tags: [Provisioning]
+      summary: Provision a server
+      operationId: createServer
+      description: |
+        Requires the cluster-level `servers:create` permission. The server ID is
+        immutable and unique across existing and dynamically provisioned servers.
+        The server registration must be durable before the request is accepted.
+        Retrying with the same caller, server ID, key, and request returns the
+        recorded operation. If acceptance is uncertain, retry with the original
+        key and payload. The idempotency record lasts as long as the registration.
+      parameters:
+        - $ref: '#/components/parameters/CreateIdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateServerRequest'
+            example:
+              server_id: factory
+      responses:
+        '202':
+          description: A new operation was recorded or a matching operation is still active.
+          headers:
+            Location:
+              $ref: '#/components/headers/ProvisioningOperationLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisioningOperation'
+              examples:
+                pending:
+                  $ref: '#/components/examples/PendingProvisioningOperation'
+        '200':
+          description: A matching operation has reached a terminal state.
+          headers:
+            Location:
+              $ref: '#/components/headers/ProvisioningOperationLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProvisioningOperation'
+              examples:
+                succeeded:
+                  $ref: '#/components/examples/SuccessfulProvisioningOperation'
+                failed:
+                  $ref: '#/components/examples/FailedProvisioningOperation'
+        '400':
+          description: Malformed JSON, unknown fields, an invalid server ID, or a missing or invalid idempotency key.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WriteForbidden'
+        '409':
+          description: The server ID belongs to another request or an existing registration.
+        '503':
+          description: The API could not confirm durable acceptance. Retry with the original key and payload.
+  /api/{server}/status:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+    get:
+      tags: [Server reads]
+      summary: Get server status
+      operationId: getServerStatus
+      description: Requires per-server view permission. Reads status from the selected checker.
+      responses:
+        '200':
+          description: Current server status. The public response schema is open.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ReadForbidden'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/{server}/players:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+    get:
+      tags: [Server reads]
+      summary: List connected players
+      operationId: listServerPlayers
+      description: Requires per-server view permission. Reads the current session from the selected checker.
+      responses:
+        '200':
+          description: Players in the current session. The public response schema is open.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ReadForbidden'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/{server}/saves:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+    get:
+      tags: [Server reads]
+      summary: List saves
+      operationId: listServerSaves
+      description: Requires per-server view permission. Reads the save list from the selected checker.
+      responses:
+        '200':
+          description: The server's saves. The public response schema is open.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ReadForbidden'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/{server}/start:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+    post:
+      tags: [Lifecycle]
+      summary: Start a server
+      operationId: startServer
+      description: |
+        Requires per-server lifecycle operation permission. Sends the operation to
+        router control, including for a stopped server whose checker is unavailable.
+        The request body and lifecycle operation reference format are open.
+      responses:
+        '202':
+          $ref: '#/components/responses/OperationAccepted'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WriteForbidden'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
+        '409':
+          $ref: '#/components/responses/LifecycleConflict'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/{server}/stop:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+    post:
+      tags: [Lifecycle]
+      summary: Stop a server
+      operationId: stopServer
+      description: |
+        Requires per-server lifecycle operation permission. Sends the operation to
+        router control. Stopping scales the game workload to zero and retains its
+        persistent storage. The request body and lifecycle operation reference
+        format are open.
+      responses:
+        '202':
+          $ref: '#/components/responses/OperationAccepted'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WriteForbidden'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
+        '409':
+          $ref: '#/components/responses/LifecycleConflict'
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/{server}/actions:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+    post:
+      tags: [RCON actions]
+      summary: Submit a game action
+      operationId: submitServerAction
+      description: |
+        Requires per-server checker management permission. Sends an allowlisted
+        game action to the selected checker. The public request, response, and
+        operation reference formats are open. These checker JSON inputs illustrate
+        the proposed action payloads for the public route.
+
+        | RCON command | Checker JSON input |
+        | --- | --- |
+        | `DSSaveGame` | `{"type":"save_world","name":"Backup"}`. The checker also accepts `{"type":"save_world"}`. |
+        | `DSNewGame` | `{"type":"create_world","name":"New World","mode":"standard"}` |
+        | `DSLoadGame` | `{"type":"load_world","name":"SAVE_1"}` |
+        | `DSKickPlayerGuid` | `{"type":"kick_player","player_id":"550e8400-e29b-41d4-a716-446655440000"}`. Use the GUID of a connected player. |
+        | `DSSetPlayerCategoryForPlayerName` | `{"type":"set_player_category","player_name":"Player Name","category":"whitelisted"}` |
+        | `DSSetDenyUnlisted` | `{"type":"set_whitelist","enabled":true}` |
+        | `DSServerShutdown` | `{"type":"shutdown_server"}` |
+
+        `shutdown_server` asks the game process to exit. Lifecycle stop controls
+        the workload through router control.
+      responses:
+        '202':
+          $ref: '#/components/responses/OperationAccepted'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/WriteForbidden'
+        '404':
+          $ref: '#/components/responses/ServerNotFound'
+        '409':
+          description: The request conflicts with an existing operation.
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+  /api/{server}/operations/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+      - name: id
+        in: path
+        required: true
+        description: |
+          The public operation identifier. Provisioning uses `api-<UUID>`.
+          The public formats for checker and router control IDs are open.
+        schema:
+          type: string
+    get:
+      tags: [Operations]
+      summary: Get an operation
+      operationId: getServerOperation
+      description: |
+        Resolve the operation using the server ID and operation ID, then apply the
+        owning service's read permission. For provisioning, allow the original
+        creator with current `servers:create` permission or a caller with per-server
+        view permission. Provisioning status is available before the checker starts.
+      responses:
+        '200':
+          description: |
+            Current operation. An `api-<UUID>` operation returns the same JSON
+            `ProvisioningOperation` representation as `POST /api/servers`.
+            Public checker and lifecycle response schemas are open.
+          content:
+            application/json:
+              examples:
+                pendingProvisioning:
+                  $ref: '#/components/examples/PendingProvisioningOperation'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/ReadForbidden'
+        '404':
+          description: The server or operation was not found, or the operation belongs to another server.
+        '503':
+          $ref: '#/components/responses/UpstreamUnavailable'
+components:
+  parameters:
+    Server:
+      name: server
+      in: path
+      required: true
+      description: Immutable server ID from the registry, including existing operator-managed servers.
+      schema:
+        type: string
+      example: factory
+    CreateIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique key for this create request. Reuse it with the same payload when retrying.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        not:
+          pattern: '[^!-~]'
+      example: create-factory-001
+  headers:
+    ProvisioningOperationLocation:
+      description: Relative lookup URI in the form `/api/{server}/operations/{id}`.
+      required: true
+      schema:
+        type: string
+        format: uri-reference
+      example: /api/factory/operations/api-550e8400-e29b-41d4-a716-446655440000
+  responses:
+    Unauthenticated:
+      description: A verified caller identity is required.
+    ReadForbidden:
+      description: The caller lacks the required read permission.
+    WriteForbidden:
+      description: The caller lacks the required permission or required CSRF validation failed.
+    ServerNotFound:
+      description: The requested server is not registered.
+    UpstreamUnavailable:
+      description: The service is temporarily unable to fulfill the request.
+    OperationAccepted:
+      description: |
+        A new operation was accepted. The reference identifies its server and
+        owning service. The response fields and reference encoding are open.
+    LifecycleConflict:
+      description: The request conflicts with the current server state. Initial provisioning must succeed before ordinary start or stop operations.
+  schemas:
+    ProvisionedServerId:
+      description: Lowercase DNS label starting with a letter. The name `servers` is reserved.
+      type: string
+      minLength: 1
+      maxLength: 40
+      pattern: '^[a-z](?:[a-z0-9-]*[a-z0-9])?$(?!\s)'
+      not:
+        const: servers
+    CreateServerRequest:
+      type: object
+      required: [server_id]
+      additionalProperties: false
+      properties:
+        server_id:
+          $ref: '#/components/schemas/ProvisionedServerId'
+    ProvisioningOperation:
+      type: object
+      required: [server_id, operation_id, state, external_join]
+      properties:
+        server_id:
+          $ref: '#/components/schemas/ProvisionedServerId'
+        operation_id:
+          description: Provisioning operation identifier in `api-<UUID>` format.
+          type: string
+          pattern: '^api-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$(?!\s)'
+        state:
+          type: string
+          enum: [pending, running, succeeded, failed]
+        stage:
+          description: Current reconciliation stage when available.
+          type: string
+          enum: [reserve_endpoint, prepare_resources, install_route, start_server]
+        endpoint:
+          description: Game endpoint, present once reserved.
+          type: object
+          required: [ipv4, port]
+          properties:
+            ipv4:
+              type: string
+              format: ipv4
+            port:
+              type: integer
+              const: 8777
+        error:
+          description: Redacted failure information.
+          type: object
+          required: [code]
+          properties:
+            code:
+              type: string
+              enum:
+                - no_ingress_slot
+                - resource_conflict
+                - admission_denied
+                - route_rejected
+                - provisioning_timeout
+        external_join:
+          description: Independent external game join verification, initially `unverified`.
+          type: string
+          examples: [unverified]
+      if:
+        properties:
+          state:
+            const: failed
+      then:
+        required: [error]
+  examples:
+    PendingProvisioningOperation:
+      summary: Durable registration awaiting reconciliation
+      value:
+        server_id: factory
+        operation_id: api-550e8400-e29b-41d4-a716-446655440000
+        state: pending
+        external_join: unverified
+    SuccessfulProvisioningOperation:
+      summary: Game ready with an installed route
+      value:
+        server_id: factory
+        operation_id: api-550e8400-e29b-41d4-a716-446655440000
+        state: succeeded
+        endpoint:
+          ipv4: 192.0.2.17
+          port: 8777
+        external_join: unverified
+    FailedProvisioningOperation:
+      summary: Provisioning ended because all ingress slots are reserved
+      value:
+        server_id: factory
+        operation_id: api-550e8400-e29b-41d4-a716-446655440000
+        state: failed
+        stage: reserve_endpoint
+        error:
+          code: no_ingress_slot
+        external_join: unverified
