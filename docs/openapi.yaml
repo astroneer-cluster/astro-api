@@ -1,16 +1,13 @@
 openapi: 3.1.0
 info:
-  title: Astro API (planned)
+  title: Astro API
   version: 0.1.0-draft
   description: |
-    Draft contract for the public Astroneer management API. The current `astro-api`
-    binary provides a CLI scaffold. This document describes planned HTTPS endpoints.
-
-    Every request requires a verified caller identity. The public authentication
-    mechanism and credential names are open. If a browser session cookie is used,
-    state-changing requests require CSRF validation. Identity and roles come from
-    verified authentication. The service resolves the upstream from the registered
-    server ID and configured destinations.
+    The server status route accepts operator-provisioned bearer credentials.
+    It selects an upstream from the registered server ID and configured destination.
+    Caller identity and grants come from the verified credential. Other management
+    routes are planned. If a future browser session uses cookies, state-changing
+    requests require CSRF validation.
 
     When handled or forwarded, `Idempotency-Key` is scoped to the authenticated
     caller, server, and request type. The create route defines its header rules
@@ -94,17 +91,45 @@ paths:
       summary: Get server status
       operationId: getServerStatus
       description: Requires per-server view permission. Reads status from the selected checker.
+      security:
+        - OperatorBearer: []
       responses:
         '200':
-          description: Current server status. The public response schema is open.
+          description: Current server status.
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
         '401':
-          $ref: '#/components/responses/Unauthenticated'
+          description: Missing or invalid operator credential.
+          headers:
+            WWW-Authenticate:
+              schema: {type: string, const: Bearer}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusError'
         '403':
-          $ref: '#/components/responses/ReadForbidden'
+          description: The verified caller has no grant for the registered server.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusError'
         '404':
-          $ref: '#/components/responses/ServerNotFound'
+          description: The requested server is not registered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusError'
         '503':
-          $ref: '#/components/responses/UpstreamUnavailable'
+          description: The checker is unavailable or its response is invalid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusError'
   /api/{server}/players:
     parameters:
       - $ref: '#/components/parameters/Server'
@@ -270,6 +295,11 @@ paths:
         '503':
           $ref: '#/components/responses/UpstreamUnavailable'
 components:
+  securitySchemes:
+    OperatorBearer:
+      type: http
+      scheme: bearer
+      description: Operator-provisioned token supplied in the Authorization header.
   parameters:
     Server:
       name: server
@@ -317,6 +347,63 @@ components:
     LifecycleConflict:
       description: The request conflicts with the current server state. Initial provisioning must succeed before ordinary start or stop operations.
   schemas:
+    StatusError:
+      type: object
+      required: [code]
+      properties:
+        code:
+          type: string
+          enum: [unauthenticated, forbidden, not_found, upstream_unavailable]
+    Status:
+      type: object
+      required: [server_id, local, external, server_name, build, average_fps, access, world]
+      properties:
+        server_id: {type: string}
+        local:
+          $ref: '#/components/schemas/Local'
+        external:
+          $ref: '#/components/schemas/External'
+        server_name: {type: [string, 'null']}
+        build: {type: [string, 'null']}
+        average_fps: {type: [number, 'null']}
+        access:
+          anyOf:
+            - $ref: '#/components/schemas/Access'
+            - type: 'null'
+        world:
+          anyOf:
+            - $ref: '#/components/schemas/World'
+            - type: 'null'
+    Local:
+      type: object
+      required: [state, checked_at, udp_bound, rcon_responded, reason]
+      properties:
+        state: {type: string, enum: [starting, ready, degraded]}
+        checked_at: {type: [string, 'null'], format: date-time}
+        udp_bound: {type: boolean}
+        rcon_responded: {type: boolean}
+        reason: {type: [string, 'null']}
+    External:
+      type: object
+      description: The checker leaves external game connectivity unverified.
+      required: [state, checked_at]
+      properties:
+        state: {type: string, const: unknown}
+        checked_at: {type: 'null'}
+    Access:
+      type: object
+      required: [has_password, whitelist_only]
+      properties:
+        has_password: {type: [boolean, 'null']}
+        whitelist_only: {type: [boolean, 'null']}
+    World:
+      type: object
+      required: [name, online_players, max_players, creative_mode]
+      properties:
+        name: {type: [string, 'null']}
+        online_players: {type: [integer, 'null'], minimum: 0}
+        max_players: {type: [integer, 'null'], minimum: 0}
+        creative_mode: {type: [boolean, 'null']}
     ProvisionedServerId:
       description: Lowercase DNS label starting with a letter. The name `servers` is reserved.
       type: string
