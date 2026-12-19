@@ -123,6 +123,30 @@ async fn rejects_a_positional_slot_without_updating_kubernetes() {
 }
 
 #[tokio::test]
+async fn confirms_existing_v2_ownership_without_writing_or_allocating() {
+    let mock = Arc::new(MockConfigMap::new(false, false));
+    mock.document.lock().unwrap()["data"]["reservations.json"] =
+        json!(include_str!("../../../tests/fixtures/reservations-v2.json"));
+    let (client, _tmp, task) = mock.clone().serve().await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let confirmed = client
+        .reserve(
+            "contract-test",
+            "84c0d959-a65d-40cd-bbc1-947991ebc532",
+            deadline,
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed.port, 35769);
+    assert_eq!(
+        client.reserve("new-server", "uid-new", deadline).await,
+        Err(ReservationError::Unavailable)
+    );
+    assert_eq!(mock.writes.load(Relaxed), 0);
+    task.abort();
+}
+
+#[tokio::test]
 async fn two_reconcilers_cannot_win_the_last_slot() {
     let mock = Arc::new(MockConfigMap::new(true, false));
     let (client, _tmp, task) = mock.clone().serve().await;

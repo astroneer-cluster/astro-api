@@ -203,7 +203,7 @@ impl Registration {
 
 impl Status {
     fn valid(&self) -> bool {
-        self.endpoint.is_none_or(|endpoint| endpoint.port == 8777)
+        self.endpoint.is_none_or(|endpoint| endpoint.port != 0)
             && self
                 .route_revision
                 .as_deref()

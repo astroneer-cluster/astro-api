@@ -680,7 +680,8 @@ components:
               format: ipv4
             port:
               type: integer
-              const: 8777
+              minimum: 1
+              maximum: 65535
         error:
           description: Redacted failure information.
           type: object

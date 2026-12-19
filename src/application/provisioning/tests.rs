@@ -175,6 +175,36 @@ async fn projects_terminal_failure_and_refuses_an_untrusted_registration() {
 }
 
 #[tokio::test]
+async fn exposes_the_reserved_game_port_and_refuses_zero() {
+    let registry = DurableRegistry::default();
+    let owner = caller("owner", true, false);
+    let accepted = submit(&registry, &owner, "factory", "key", "template-v1")
+        .await
+        .unwrap();
+    let mut record =
+        serde_json::to_value(registry.stored.lock().unwrap().as_ref().unwrap()).unwrap();
+    record["status"] = json!({
+        "state":"running", "stage":"prepare_resources", "deadline":"2026-12-19T00:01:00Z",
+        "endpoint":{"ipv4":"192.0.2.3","port":35769},
+    });
+    *registry.stored.lock().unwrap() = Some(serde_json::from_value(record.clone()).unwrap());
+    let observed = lookup(&registry, &owner, "factory", &accepted.operation_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(observed).unwrap()["endpoint"],
+        json!({"ipv4":"192.0.2.3","port":35769})
+    );
+
+    record["status"]["endpoint"]["port"] = json!(0);
+    *registry.stored.lock().unwrap() = Some(serde_json::from_value(record).unwrap());
+    assert!(matches!(
+        lookup(&registry, &owner, "factory", &accepted.operation_id).await,
+        Err(IntakeError::Unavailable)
+    ));
+}
+
+#[tokio::test]
 async fn pending_registration_checks_the_lifecycle_grant_before_its_state() {
     let registry = DurableRegistry::default();
     let owner = caller("owner", true, false);
