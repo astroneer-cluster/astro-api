@@ -1,11 +1,14 @@
 mod auth;
 mod checker;
 mod config;
+mod internal;
+mod router;
 
 use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc};
 
 use axum::{
     Json, Router,
+    body::to_bytes,
     extract::{
         DefaultBodyLimit, FromRequest, Path as AxumPath, Request, State, rejection::PathRejection,
     },
@@ -21,20 +24,24 @@ use crate::{
     application::{AccessDenied, registered_target},
     domain::{
         Caller, Permission,
+        lifecycle::Action as LifecycleAction,
         management::{Action, OperationRef, public_reason},
     },
 };
 
 use self::{
     auth::Credentials,
-    checker::{CheckerClient, CheckerError, MAX_ACTION_BYTES, Scope},
+    checker::{CheckerClient, CheckerError, MAX_ACTION_BYTES},
     config::Settings,
+    internal::Scope,
+    router::{RouterClient, RouterError},
 };
 
 struct App {
     registry: BTreeMap<String, Url>,
     credentials: Credentials,
     checker: CheckerClient,
+    router: Option<RouterClient>,
 }
 
 impl App {
@@ -57,6 +64,10 @@ impl App {
             server_id: id,
         })
     }
+
+    fn router(&self) -> Result<&RouterClient, ApiError> {
+        self.router.as_ref().ok_or(ApiError::Upstream)
+    }
 }
 
 pub async fn serve(config: &Path) -> Result<(), &'static str> {
@@ -65,6 +76,7 @@ pub async fn serve(config: &Path) -> Result<(), &'static str> {
         registry: settings.registry,
         credentials: settings.credentials,
         checker: CheckerClient::new(settings.checker_tls)?,
+        router: settings.router_control.map(RouterClient::new).transpose()?,
     });
     let routes = Router::new()
         .route("/api/{server}/status", get(status).head(unsupported_method))
@@ -76,6 +88,14 @@ pub async fn serve(config: &Path) -> Result<(), &'static str> {
         .route(
             "/api/{server}/actions",
             post(action).fallback(action_method_not_allowed),
+        )
+        .route(
+            "/api/{server}/start",
+            post(start).fallback(action_method_not_allowed),
+        )
+        .route(
+            "/api/{server}/stop",
+            post(stop).fallback(action_method_not_allowed),
         )
         .route(
             "/api/{server}/operations/{id}",
@@ -192,15 +212,66 @@ async fn operation(
     let scope = app
         .scope(caller, &server_id)
         .map_err(|_| ApiError::NotFound)?;
-    let Some(OperationRef::Checker(checker_id)) = OperationRef::parse(&operation_id) else {
-        return Err(ApiError::NotFound);
-    };
-    let result = app.checker.operation(&scope, checker_id).await?;
-    Ok(no_store(json!({
-        "server_id": server_id, "operation_id": operation_id, "state": result.state,
-        "action": result.action, "updated_at": result.updated_at,
-        "reason": result.reason.as_deref().filter(|reason| public_reason(reason)),
-    })))
+    match OperationRef::parse(&operation_id) {
+        Some(OperationRef::Checker(checker_id)) => {
+            let result = app.checker.operation(&scope, checker_id).await?;
+            Ok(no_store(json!({
+                "server_id": server_id, "operation_id": operation_id, "state": result.state,
+                "action": result.action, "updated_at": result.updated_at,
+                "reason": result.reason.as_deref().filter(|reason| public_reason(reason)),
+            })))
+        }
+        Some(OperationRef::Router) => Ok(no_store(
+            app.router()?.operation(&scope, &operation_id).await?,
+        )),
+        Some(OperationRef::Api) | None => Err(ApiError::NotFound),
+    }
+}
+
+async fn start(
+    State(app): State<Arc<App>>,
+    id: Result<AxumPath<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    transition(&app, id, request, LifecycleAction::Start).await
+}
+
+async fn stop(
+    State(app): State<Arc<App>>,
+    id: Result<AxumPath<String>, PathRejection>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    transition(&app, id, request, LifecycleAction::Stop).await
+}
+
+async fn transition(
+    app: &App,
+    id: Result<AxumPath<String>, PathRejection>,
+    request: Request,
+    action: LifecycleAction,
+) -> Result<Response, ApiError> {
+    let caller = app.identify(request.headers())?;
+    let AxumPath(id) = id.map_err(|_| ApiError::NotFound)?;
+    let scope = app.scope(caller, &id)?;
+    if !matches!(scope.permission, Permission::Operate) {
+        return Err(ApiError::Forbidden);
+    }
+    let key = idempotency_key(request.headers())?.to_owned();
+    // The initial lifecycle API accepts only an empty body. Limit allocation to zero bytes.
+    to_bytes(request.into_body(), 0)
+        .await
+        .map_err(|_| ApiError::InvalidLifecycle)?;
+    let (status, operation) = app.router()?.submit(&scope, &key, action).await?;
+    let location = format!("/api/{id}/operations/{}", operation.operation_id);
+    Ok((
+        status,
+        [
+            (header::LOCATION, location.as_str()),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Json(operation),
+    )
+        .into_response())
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<&str, ApiError> {
@@ -244,6 +315,19 @@ enum ApiError {
     InvalidAction,
     PayloadTooLarge,
     Conflict,
+    InvalidLifecycle,
+    LifecycleConflict,
+}
+
+impl From<RouterError> for ApiError {
+    fn from(error: RouterError) -> Self {
+        match error {
+            RouterError::InvalidInput => Self::InvalidLifecycle,
+            RouterError::Conflict => Self::LifecycleConflict,
+            RouterError::NotFound => Self::NotFound,
+            RouterError::Unavailable => Self::Upstream,
+        }
+    }
 }
 
 impl From<CheckerError> for ApiError {
@@ -270,6 +354,8 @@ impl IntoResponse for ApiError {
             Self::InvalidAction => (StatusCode::BAD_REQUEST, "invalid_action"),
             Self::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "action_too_large"),
             Self::Conflict => (StatusCode::CONFLICT, "idempotency_conflict"),
+            Self::InvalidLifecycle => (StatusCode::BAD_REQUEST, "invalid_lifecycle_request"),
+            Self::LifecycleConflict => (StatusCode::CONFLICT, "lifecycle_conflict"),
         };
         let mut response = (
             status,

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
+pub mod lifecycle;
 pub mod management;
 
 #[derive(Clone, Copy, Deserialize)]

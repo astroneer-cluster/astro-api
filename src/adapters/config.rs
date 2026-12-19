@@ -16,17 +16,42 @@ use super::auth::Credentials;
 #[serde(deny_unknown_fields)]
 struct Config {
     listen: SocketAddr,
-    checker_tls: CheckerTls,
+    checker_tls: TlsFiles,
+    router_control: Option<RouterConfig>,
     servers: Vec<ServerConfig>,
     callers: Vec<CallerConfig>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CheckerTls {
+pub(super) struct TlsFiles {
     pub(super) ca_file: PathBuf,
     pub(super) cert_file: PathBuf,
     pub(super) key_file: PathBuf,
+}
+
+impl TlsFiles {
+    fn absolute(&self) -> bool {
+        [
+            self.ca_file.as_path(),
+            self.cert_file.as_path(),
+            self.key_file.as_path(),
+        ]
+        .iter()
+        .all(|path| path.is_absolute())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RouterConfig {
+    url: String,
+    tls: TlsFiles,
+}
+
+pub(super) struct RouterSettings {
+    pub origin: Url,
+    pub tls: TlsFiles,
 }
 
 #[derive(Deserialize)]
@@ -46,7 +71,8 @@ struct CallerConfig {
 
 pub(super) struct Settings {
     pub(super) listen: SocketAddr,
-    pub(super) checker_tls: CheckerTls,
+    pub(super) checker_tls: TlsFiles,
+    pub(super) router_control: Option<RouterSettings>,
     pub(super) registry: BTreeMap<String, Url>,
     pub(super) credentials: Credentials,
 }
@@ -55,23 +81,25 @@ impl Settings {
     pub(super) fn load(path: &Path) -> Result<Self, &'static str> {
         let file = fs::read(path).map_err(|_| "cannot read configuration file")?;
         let config: Config = serde_json::from_slice(&file).map_err(|_| "invalid configuration")?;
-        if [
-            &config.checker_tls.ca_file,
-            &config.checker_tls.cert_file,
-            &config.checker_tls.key_file,
-        ]
-        .iter()
-        .any(|path| !path.is_absolute())
-        {
+        if !config.checker_tls.absolute() {
             return Err("checker TLS paths must be absolute");
         }
+        let router_control = match config.router_control {
+            Some(router) if router.tls.absolute() => Some(RouterSettings {
+                origin: https_origin(&router.url).ok_or("router URL must be an HTTPS origin")?,
+                tls: router.tls,
+            }),
+            Some(_) => return Err("router TLS paths must be absolute"),
+            None => None,
+        };
 
         let mut registry = BTreeMap::new();
         for ServerConfig { id, checker_url } in config.servers {
             if !valid_server_id(&id) {
                 return Err("invalid registered server ID");
             }
-            if registry.insert(id, checker_origin(&checker_url)?).is_some() {
+            let origin = https_origin(&checker_url).ok_or("checker URL must be an HTTPS origin")?;
+            if registry.insert(id, origin).is_some() {
                 return Err("duplicate registered server ID");
             }
         }
@@ -102,14 +130,15 @@ impl Settings {
         Ok(Self {
             listen: config.listen,
             checker_tls: config.checker_tls,
+            router_control,
             registry,
             credentials,
         })
     }
 }
 
-fn checker_origin(value: &str) -> Result<Url, &'static str> {
-    let url = Url::parse(value).map_err(|_| "invalid checker URL")?;
+fn https_origin(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
     if url.scheme() != "https"
         || url.host().is_none()
         || !url.username().is_empty()
@@ -118,7 +147,7 @@ fn checker_origin(value: &str) -> Result<Url, &'static str> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err("checker URL must be an HTTPS origin");
+        return None;
     }
-    Ok(url)
+    Some(url)
 }

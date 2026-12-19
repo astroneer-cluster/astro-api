@@ -48,8 +48,19 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
     let mut client_params = CertificateParams::default();
     client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     let client_cert = client_params.signed_by(&client_key, &ca).unwrap();
-    let factory = mock_checker("factory", "viewer", "view", &ca).await;
-    let second = mock_checker("second", "operator", "operate", &ca).await;
+    let factory = mock_checker("factory", "viewer", "view", &ca, false).await;
+    let second = mock_checker("second", "operator", "operate", &ca, false).await;
+    let mut router_ca_params = CertificateParams::default();
+    router_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let router_ca =
+        CertifiedIssuer::self_signed(router_ca_params, KeyPair::generate().unwrap()).unwrap();
+    let router_key = KeyPair::generate().unwrap();
+    let mut router_client_params = CertificateParams::default();
+    router_client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let router_cert = router_client_params
+        .signed_by(&router_key, &router_ca)
+        .unwrap();
+    let router = mock_checker("second", "operator", "operate", &router_ca, true).await;
     let free_address = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
     let api_address = free_address.local_addr().unwrap();
     let config = json!({
@@ -58,6 +69,14 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
             "ca_file": write("ca.pem", &ca.pem()),
             "cert_file": write("client.pem", &client_cert.pem()),
             "key_file": write("client-key.pem", &client_key.serialize_pem()),
+        },
+        "router_control": {
+            "url": router.origin,
+            "tls": {
+                "ca_file": write("router-ca.pem", &router_ca.pem()),
+                "cert_file": write("router-client.pem", &router_cert.pem()),
+                "key_file": write("router-client-key.pem", &router_key.serialize_pem()),
+            },
         },
         "servers": [
             { "id": "factory", "checker_url": factory.origin },
@@ -272,7 +291,7 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
     let second_count = second.requests.load(Ordering::Relaxed);
     for path in [
         public_path,
-        format!("/api/second/operations/router-{OPERATION_UUID}"),
+        format!("/api/second/operations/api-{OPERATION_UUID}"),
     ] {
         let token = if path.contains("/checker-") {
             VIEWER_TOKEN
@@ -322,6 +341,70 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .send()
         .await
         .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let response = client
+        .get(&factory_status)
+        .bearer_auth(VIEWER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_status(response, "factory").await;
+
+    let lifecycle = |verb: &str, key: &str| {
+        client
+            .post(format!("{second_api}/{verb}"))
+            .bearer_auth(OPERATOR_TOKEN)
+            .header("idempotency-key", key)
+    };
+    let denied = client
+        .post(format!("{factory_api}/start"))
+        .bearer_auth(VIEWER_TOKEN)
+        .header("idempotency-key", "start-once")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let invalid = lifecycle("start", "start-once")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(router.requests.load(Ordering::Relaxed), 0);
+
+    let router_id = format!("router-{OPERATION_UUID}");
+    let router_path = format!("/api/second/operations/{router_id}");
+    for (status, state, reason) in [
+        (StatusCode::ACCEPTED, "running", Value::Null),
+        (StatusCode::OK, "succeeded", json!("ready")),
+    ] {
+        let response = lifecycle("start", "start-once").send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.headers()[header::LOCATION], router_path.as_str());
+        assert_eq!(
+            json_body(response).await,
+            json!({"server_id":"second", "operation_id":router_id, "action":"start", "state":state, "reason":reason})
+        );
+    }
+    let response = lifecycle("stop", "stop-once").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let lookup = client
+        .get(format!("http://{api_address}{router_path}"))
+        .bearer_auth(OPERATOR_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lookup.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(lookup).await,
+        json!({"server_id":"second", "operation_id":router_id, "action":"start", "state":"succeeded", "reason":"ready"})
+    );
+    assert_eq!(router.requests.load(Ordering::Relaxed), 4);
+    router.reply.send(Reply::WrongServer).unwrap();
+    let response = lifecycle("start", "start-once").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    router.server.abort();
+    let response = lifecycle("start", "start-once").send().await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let response = client
         .get(&factory_status)
@@ -390,6 +473,7 @@ async fn mock_checker(
     actor: &'static str,
     permission: &'static str,
     ca: &CertifiedIssuer<'_, KeyPair>,
+    router: bool,
 ) -> MockChecker {
     let key = KeyPair::generate().unwrap();
     let mut params = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
@@ -438,7 +522,11 @@ async fn mock_checker(
                 let submissions = submissions.clone();
                 async move {
                     let response = if valid {
-                        mock_request(id, reply, request, &submissions).await
+                        if router {
+                            mock_router_request(request, &submissions, reply).await
+                        } else {
+                            mock_request(id, reply, request, &submissions).await
+                        }
                     } else {
                         StatusCode::FORBIDDEN.into_response()
                     };
@@ -457,6 +545,49 @@ async fn mock_checker(
         reply,
         server,
     }
+}
+
+async fn mock_router_request(
+    request: Request<Incoming>,
+    submissions: &AtomicUsize,
+    reply: Reply,
+) -> axum::response::Response {
+    let router_id = format!("router-{OPERATION_UUID}");
+    let (status, state, reason) = match (request.method().as_str(), request.uri().path()) {
+        ("POST", "/servers/second/start") => {
+            assert!(single_value(
+                request.headers(),
+                "idempotency-key",
+                "start-once"
+            ));
+            assert!(
+                to_bytes(Body::new(request.into_body()), 0)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            if submissions.fetch_add(1, Ordering::Relaxed) == 0 {
+                (StatusCode::ACCEPTED, "running", Value::Null)
+            } else {
+                (StatusCode::OK, "succeeded", json!("ready"))
+            }
+        }
+        ("POST", "/servers/second/stop")
+            if single_value(request.headers(), "idempotency-key", "stop-once") =>
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        ("GET", path) if path == format!("/operations/{router_id}") => {
+            (StatusCode::OK, "succeeded", json!("ready"))
+        }
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let server_id = if matches!(reply, Reply::WrongServer) {
+        "factory"
+    } else {
+        "second"
+    };
+    (status, Json(json!({"server_id":server_id, "operation_id":router_id, "action":"start", "state":state, "reason":reason}))).into_response()
 }
 
 async fn mock_request(

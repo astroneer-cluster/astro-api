@@ -2,7 +2,7 @@
 
 A Rust API for managing Astroneer dedicated servers from one place. It is designed to authenticate administrative requests, check per-server permissions, and forward game status and commands to `astro-checker` and server start and stop requests to `astro-router`.
 
-The API serves authenticated per-server status, player and save reads, and game actions. Start it on a private listener behind the HTTPS ingress and supply the registry, checker mTLS identity and operator token files described in the [SPEC](docs/SPEC.md#initial-status-service).
+The API serves authenticated per-server status, player and save reads, game actions, and start and stop requests. Run it on a private listener behind the HTTPS ingress. Configure the registry, checker mTLS identity and token files as described in the [SPEC](docs/SPEC.md#initial-status-service). To enable lifecycle requests, add the [router control endpoint and its dedicated credentials](docs/SPEC.md#lifecycle-gateway).
 
 ```sh
 astro-api serve --config /etc/astro-api/config.json
@@ -41,7 +41,7 @@ docker run --rm astro-api:local --help
 | `GET /api/{server}/status` | The selected server's `astro-checker` | Implemented |
 | `GET /api/{server}/players` · `GET /api/{server}/saves` | The selected server's `astro-checker` | Implemented |
 | `POST /api/{server}/actions` · `GET /api/{server}/operations/{id}` | The selected server's `astro-checker` game command API | Implemented for checker actions |
-| `POST /api/{server}/start` · `POST /api/{server}/stop` | The `astro-router` server control API | Planned |
+| `POST /api/{server}/start` · `POST /api/{server}/stop` | The `astro-router` server control API | Implemented when router control is configured |
 
 ## Development documentation
 

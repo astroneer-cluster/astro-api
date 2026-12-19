@@ -3,17 +3,16 @@ info:
   title: Astro API
   version: 0.1.0-draft
   description: |
-    Checker management routes accept operator-provisioned bearer credentials.
+    Checker and lifecycle routes accept operator-provisioned bearer credentials.
     They select an upstream from the registered server ID and configured destination.
-    Caller identity and grants come from the verified credential. Lifecycle and
+    Caller identity and grants come from the verified credential. Server
     provisioning routes are planned. If a future browser session uses cookies, state-changing
     requests require CSRF validation.
 
     When handled or forwarded, `Idempotency-Key` is scoped to the authenticated
-    caller, server, and request type. The create route defines its header rules
-    explicitly. Public lifecycle and action header requirements and replay response
-    formats remain open. A new asynchronous operation returns `202` with a reference
-    the caller can use to look it up. A matching retry returns the existing operation.
+    caller, server, and request type. A new asynchronous operation returns `202`
+    with a reference the caller can use to look it up. A matching retry returns
+    the existing operation.
 servers:
   - url: https://astro-api.example.invalid
     description: Placeholder for the HTTPS ingress.
@@ -37,7 +36,7 @@ paths:
         recorded operation. If acceptance is uncertain, retry with the original
         key and payload. The idempotency record lasts as long as the registration.
       parameters:
-        - $ref: '#/components/parameters/CreateIdempotencyKey'
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -188,12 +187,18 @@ paths:
       summary: Start a server
       operationId: startServer
       description: |
-        Requires per-server lifecycle operation permission. Sends the operation to
-        router control, including for a stopped server whose checker is unavailable.
-        The request body and lifecycle operation reference format are open.
+        Starts the registered workload through router control. Requires the server's operate grant and an empty body.
+      security:
+        - OperatorBearer: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       responses:
         '202':
-          $ref: '#/components/responses/OperationAccepted'
+          $ref: '#/components/responses/LifecycleAccepted'
+        '200':
+          $ref: '#/components/responses/LifecycleReplay'
+        '400':
+          description: The idempotency key is invalid or the request body is not empty.
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
@@ -212,13 +217,18 @@ paths:
       summary: Stop a server
       operationId: stopServer
       description: |
-        Requires per-server lifecycle operation permission. Sends the operation to
-        router control. Stopping scales the game workload to zero and retains its
-        persistent storage. The request body and lifecycle operation reference
-        format are open.
+        Stops the workload through router control and retains persistent storage. Requires the server's operate grant and an empty body.
+      security:
+        - OperatorBearer: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       responses:
         '202':
-          $ref: '#/components/responses/OperationAccepted'
+          $ref: '#/components/responses/LifecycleAccepted'
+        '200':
+          $ref: '#/components/responses/LifecycleReplay'
+        '400':
+          description: The idempotency key is invalid or the request body is not empty.
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
@@ -245,7 +255,7 @@ paths:
       security:
         - OperatorBearer: []
       parameters:
-        - $ref: '#/components/parameters/CreateIdempotencyKey'
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -288,7 +298,7 @@ paths:
       - name: id
         in: path
         required: true
-        description: Owner-prefixed ID. Checker uses checker-<uuid>. The router and API owner routes are planned.
+        description: Owner-prefixed ID. Checker uses checker-<uuid>. Lifecycle uses router-<uuid>. The provisioning owner is planned.
         schema:
           type: string
           pattern: '^(checker|router|api)-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
@@ -297,18 +307,21 @@ paths:
       summary: Get an operation
       operationId: getServerOperation
       description: |
-        Resolve one owner using the prefix and server. Checker operations require
-        current view permission and the submitting actor. The UUID must be in
-        canonical lowercase hyphenated form.
+        Resolve one owner using the prefix and server. Operations require current
+        view permission and the submitting actor. Router lifecycle also permits
+        an actor who joined the same operation through an authorized submission.
+        The UUID must be in canonical lowercase hyphenated form.
       security:
         - OperatorBearer: []
       responses:
         '200':
-          description: Current checker operation.
+          description: Current checker or router operation.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CheckerOperation'
+                oneOf:
+                  - $ref: '#/components/schemas/CheckerOperation'
+                  - $ref: '#/components/schemas/LifecycleOperation'
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '404':
@@ -330,11 +343,11 @@ components:
       schema:
         type: string
       example: factory
-    CreateIdempotencyKey:
+    IdempotencyKey:
       name: Idempotency-Key
       in: header
       required: true
-      description: Unique key for this create request. Reuse it with the same payload when retrying.
+      description: Unique key for this request. Reuse it with the same request when retrying.
       schema:
         type: string
         minLength: 1
@@ -351,6 +364,21 @@ components:
         format: uri-reference
       example: /api/factory/operations/api-550e8400-e29b-41d4-a716-446655440000
   responses:
+    LifecycleAccepted:
+      description: New or active lifecycle operation.
+      headers: &lifecycleLocation
+        Location:
+          description: Relative canonical public operation URL.
+          required: true
+          schema: {type: string, format: uri-reference}
+      content: &lifecycleOperation
+        application/json:
+          schema:
+            $ref: '#/components/schemas/LifecycleOperation'
+    LifecycleReplay:
+      description: Terminal result of a matching lifecycle request.
+      headers: *lifecycleLocation
+      content: *lifecycleOperation
     Unauthenticated:
       description: A verified caller identity is required.
     ReadForbidden:
@@ -368,6 +396,21 @@ components:
     LifecycleConflict:
       description: The request conflicts with the current server state. Initial provisioning must succeed before ordinary start or stop operations.
   schemas:
+    LifecycleOperation:
+      type: object
+      required: [server_id, operation_id, action, state, reason]
+      properties:
+        server_id: {type: string}
+        operation_id:
+          type: string
+          pattern: '^router-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
+        action: {type: string, enum: [start, stop]}
+        state: {type: string, enum: [queued, running, succeeded, failed, interrupted]}
+        reason:
+          oneOf:
+            - type: string
+              enum: [maintenance, startup_timeout, stop_timeout, ready, stopped, retry_exhausted]
+            - type: 'null'
     OnlinePlayer:
       type: object
       required: [id, name, category]
