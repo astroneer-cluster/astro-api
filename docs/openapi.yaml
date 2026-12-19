@@ -5,8 +5,9 @@ info:
   description: |
     Checker and lifecycle routes accept operator-provisioned bearer credentials.
     They select an upstream from the registered server ID and configured destination.
-    Caller identity and grants come from the verified credential. Server
-    provisioning routes are planned. If a future browser session uses cookies, state-changing
+    Caller identity and grants come from the verified credential. Durable server
+    provisioning intake is available through an optional deployment configuration.
+    Its reconciliation remains planned. If a future browser session uses cookies, state-changing
     requests require CSRF validation.
 
     When handled or forwarded, `Idempotency-Key` is scoped to the authenticated
@@ -28,8 +29,10 @@ paths:
       tags: [Provisioning]
       summary: Provision a server
       operationId: createServer
+      security:
+        - OperatorBearer: []
       description: |
-        Requires the cluster-level `servers:create` permission. The server ID is
+        Requires the configured provisioning intake and the `servers:create` permission. The server ID is
         immutable and unique across existing and dynamically provisioned servers.
         The server registration must be durable before the request is accepted.
         Retrying with the same caller, server ID, key, and request returns the
@@ -78,6 +81,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/WriteForbidden'
+        '404':
+          description: The optional intake is disabled.
         '409':
           description: The server ID belongs to another request or an existing registration.
         '503':
@@ -298,7 +303,7 @@ paths:
       - name: id
         in: path
         required: true
-        description: Owner-prefixed ID. Checker uses checker-<uuid>. Lifecycle uses router-<uuid>. The provisioning owner is planned.
+        description: Owner-prefixed ID. Checker uses checker-<uuid>. Lifecycle uses router-<uuid>. Provisioning uses api-<uuid>.
         schema:
           type: string
           pattern: '^(checker|router|api)-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'
@@ -310,22 +315,25 @@ paths:
         Resolve one owner using the prefix and server. Operations require current
         view permission and the submitting actor. Router lifecycle also permits
         an actor who joined the same operation through an authorized submission.
-        The UUID must be in canonical lowercase hyphenated form.
+        A provisioning operation is readable by its creator with current create
+        permission or a caller granted view on the target server. The UUID must
+        be in canonical lowercase hyphenated form.
       security:
         - OperatorBearer: []
       responses:
         '200':
-          description: Current checker or router operation.
+          description: Current checker, router, or provisioning operation.
           content:
             application/json:
               schema:
                 oneOf:
                   - $ref: '#/components/schemas/CheckerOperation'
                   - $ref: '#/components/schemas/LifecycleOperation'
+                  - $ref: '#/components/schemas/ProvisioningOperation'
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '404':
-          description: The reference is invalid, unavailable to this caller, or names an unimplemented owner.
+          description: The reference is invalid, unavailable to this caller, or names a disabled owner.
         '503':
           $ref: '#/components/responses/UpstreamUnavailable'
 components:
@@ -654,7 +662,7 @@ components:
         operation_id:
           description: Provisioning operation identifier in `api-<UUID>` format.
           type: string
-          pattern: '^api-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$(?!\s)'
+          pattern: '^api-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$(?!\s)'
         state:
           type: string
           enum: [pending, running, succeeded, failed]

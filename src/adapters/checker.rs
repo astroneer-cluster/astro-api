@@ -30,7 +30,7 @@ impl CheckerClient {
     }
 
     fn request(&self, method: Method, scope: &Scope<'_>, path: &str) -> RequestBuilder {
-        internal::request(&self.0, method, scope.origin, scope, path)
+        internal::request(&self.0, method, &scope.origin, scope, path)
     }
 
     pub(super) async fn status(&self, scope: &Scope<'_>) -> Result<Status, CheckerError> {

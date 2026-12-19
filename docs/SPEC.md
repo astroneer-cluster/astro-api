@@ -58,6 +58,14 @@ Idempotency-Key: create-factory-001
 
 Create the namespaced `AstroneerServer` record in `astro-servers` before returning an accepted operation. Store the initiating identity, the idempotency key fingerprint, the immutable request, the `api-<UUID>` operation ID, and the operation's status. Kubernetes enforces uniqueness by server ID. After a conflict or ambiguous API response, look up that record and compare the stored identity and request fingerprint. The same authenticated caller, server ID, and key with the same request replays the recorded operation. An existing server or operation owned by another request returns a generic conflict. Keep the idempotency and operation records for the lifetime of the server registration.
 
+### Durable intake integration
+
+Enable the intake through an optional `provisioning` configuration object with the approved `template_revision`. Assign the `servers:create` capability through the caller's `cluster_permissions` list. Use the Kubernetes API's projected CA and rotating ServiceAccount token. Keep provisioning disabled in the shipped overlays until the protected reconciliation and cluster verification are ready.
+
+Use the [AstroneerServer v1alpha1 contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#astroneerserver-v1alpha1). Read or create only namespaced registrations. Verify the returned namespace, name, registration UID, immutable request fields and operation ID before returning a success response. Project a newly accepted record with no status as pending at `reserve_endpoint`. A retry reuses the stored template revision and original reference even after deployment changes. A read endpoint resolves the named registration independently of the checker or router. It grants access only to the creator with current create permission or a caller holding view on the target server. A preassigned grant to a valid server ID never creates a registration or upstream.
+
+The intake fixture must exercise an unknown or legacy server ID, malformed requests, missing and duplicate idempotency headers, insufficient cluster permission, same-request contention, different-actor conflicts, and a persisted create whose response was lost. Restart the API between the original receipt and lookup. Verify the creator can poll before the checker exists, an explicitly granted viewer can poll, and lookup for the wrong server or operation returns `404`. Verify privileged lifecycle submits for a still-provisioning registration return `409` without calling the router. Confirm that no Secret, key digest, internal operation detail or raw Kubernetes response is returned.
+
 | Create response | Meaning |
 | --- | --- |
 | `202 Accepted` | A new operation was recorded or a matching operation is still active. |

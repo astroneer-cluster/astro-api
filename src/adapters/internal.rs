@@ -11,7 +11,7 @@ use crate::domain::{Caller, Permission};
 pub(super) const MAX_RESULT_BYTES: usize = 64 * 1024;
 
 pub(super) struct Scope<'a> {
-    pub origin: &'a Url,
+    pub origin: Url,
     pub caller: &'a Caller,
     pub permission: Permission,
     pub server_id: &'a str,
