@@ -170,6 +170,8 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
 
     for reply in [
         Reply::WrongServer,
+        Reply::MissingLocalTimestamp,
+        Reply::MissingWorld,
         Reply::Oversized,
         Reply::Redirect,
         Reply::Timeout,
@@ -245,6 +247,8 @@ struct MockChecker {
 enum Reply {
     Status,
     WrongServer,
+    MissingLocalTimestamp,
+    MissingWorld,
     Oversized,
     Redirect,
     Timeout,
@@ -332,6 +336,15 @@ async fn mock_response(id: &str, reply: Reply) -> axum::response::Response {
     match reply {
         Reply::Status => status["internal_only"] = json!("discard"),
         Reply::WrongServer => status["server_id"] = json!("factory"),
+        Reply::MissingLocalTimestamp => {
+            status["local"]
+                .as_object_mut()
+                .unwrap()
+                .remove("checked_at");
+        }
+        Reply::MissingWorld => {
+            status.as_object_mut().unwrap().remove("world");
+        }
         Reply::Oversized => status["internal_only"] = json!("a".repeat(64 * 1024)),
         Reply::Redirect => {
             return (StatusCode::FOUND, [(header::LOCATION, "/status")]).into_response();

@@ -47,19 +47,26 @@ pub struct Status {
     pub server_id: String,
     local: Local,
     external: External,
+    #[serde(deserialize_with = "Option::deserialize")]
     server_name: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     build: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     average_fps: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     access: Option<Access>,
+    #[serde(deserialize_with = "Option::deserialize")]
     world: Option<World>,
 }
 
 #[derive(Deserialize, Serialize)]
 struct Local {
     state: LocalState,
+    #[serde(deserialize_with = "Option::deserialize")]
     checked_at: Option<DateTime<FixedOffset>>,
     udp_bound: bool,
     rcon_responded: bool,
+    #[serde(deserialize_with = "Option::deserialize")]
     reason: Option<String>,
 }
 
@@ -85,14 +92,20 @@ enum ExternalState {
 
 #[derive(Deserialize, Serialize)]
 struct Access {
+    #[serde(deserialize_with = "Option::deserialize")]
     has_password: Option<bool>,
+    #[serde(deserialize_with = "Option::deserialize")]
     whitelist_only: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
 struct World {
+    #[serde(deserialize_with = "Option::deserialize")]
     name: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     online_players: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
     max_players: Option<u32>,
+    #[serde(deserialize_with = "Option::deserialize")]
     creative_mode: Option<bool>,
 }
