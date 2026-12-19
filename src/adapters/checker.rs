@@ -1,28 +1,18 @@
-use std::{fs, time::Duration};
-
-use reqwest::{
-    Certificate, Client, Identity, Method, RequestBuilder, StatusCode, Url, header,
-    redirect::Policy,
-};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, header};
 use serde::de::DeserializeOwned;
 
 use crate::domain::{
-    Caller, Permission, Status,
+    Status,
     management::{Action, CheckerOperation, CheckerSubmission, Player, Saves, canonical_uuid},
 };
 
-use super::config::CheckerTls;
+use super::{
+    config::TlsFiles,
+    internal::{self, MAX_RESULT_BYTES, Scope},
+};
 
-const MAX_RESULT_BYTES: usize = 64 * 1024;
 const MAX_LIST_BYTES: usize = 512 * 1024;
 pub(super) const MAX_ACTION_BYTES: usize = 4096;
-
-pub(super) struct Scope<'a> {
-    pub origin: &'a Url,
-    pub caller: &'a Caller,
-    pub permission: Permission,
-    pub server_id: &'a str,
-}
 
 pub(super) enum CheckerError {
     InvalidAction,
@@ -35,39 +25,12 @@ pub(super) enum CheckerError {
 pub(super) struct CheckerClient(Client);
 
 impl CheckerClient {
-    pub(super) fn new(tls: CheckerTls) -> Result<Self, &'static str> {
-        let ca = fs::read(tls.ca_file).map_err(|_| "cannot read checker CA file")?;
-        let roots = Certificate::from_pem_bundle(&ca).map_err(|_| "invalid checker CA file")?;
-        if roots.is_empty() {
-            return Err("checker CA file is empty");
-        }
-        let mut pem =
-            fs::read(tls.cert_file).map_err(|_| "cannot read checker client cert file")?;
-        pem.push(b'\n');
-        pem.extend(fs::read(tls.key_file).map_err(|_| "cannot read checker client key file")?);
-        let identity = Identity::from_pem(&pem).map_err(|_| "invalid checker client identity")?;
-        let client = Client::builder()
-            .tls_certs_only(roots)
-            .identity(identity)
-            .https_only(true)
-            .no_proxy()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|_| "invalid checker HTTPS configuration")?;
-        Ok(Self(client))
+    pub(super) fn new(tls: TlsFiles) -> Result<Self, &'static str> {
+        internal::client(tls).map(Self)
     }
 
     fn request(&self, method: Method, scope: &Scope<'_>, path: &str) -> RequestBuilder {
-        let mut url = scope.origin.clone();
-        url.set_path(path);
-        self.0
-            .request(method, url)
-            .header(header::ACCEPT, "application/json")
-            .header("x-astro-actor", &scope.caller.id)
-            .header("x-astro-permission", scope.permission.as_str())
-            .header("x-astro-server-id", scope.server_id)
+        internal::request(&self.0, method, scope.origin, scope, path)
     }
 
     pub(super) async fn status(&self, scope: &Scope<'_>) -> Result<Status, CheckerError> {
@@ -170,19 +133,10 @@ impl CheckerClient {
 }
 
 async fn read_json<T: DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     limit: usize,
 ) -> Result<T, CheckerError> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    internal::read_json(response, limit)
         .await
-        .map_err(|_| CheckerError::Unavailable)?
-    {
-        if chunk.len() > limit - body.len() {
-            return Err(CheckerError::Unavailable);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).map_err(|_| CheckerError::Unavailable)
+        .ok_or(CheckerError::Unavailable)
 }

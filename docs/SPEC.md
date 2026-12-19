@@ -16,6 +16,14 @@ Define a public operation reference format that identifies the owning service wh
 
 Distinguish `401` for unauthenticated requests, `403` for denied access, `404` for unregistered servers or operations, and `503` for upstream failures. Validate the target server ID, allowed HTTP method, and path. Accept upstream URLs and Compose paths only from configuration. Verify the identity and permissions of internal checker callers as well.
 
+### Lifecycle gateway
+
+Enable router integration with the optional `router_control` configuration object. Supply `url` as a private HTTPS origin such as `https://astro-router-control.astro-router.svc:8443`. Supply `tls` with absolute paths to `ca_file`, `cert_file`, and `key_file` for the dedicated router control CA and client identity. Use independent trust for the router and checker connections. Omitting `router_control` keeps checker management usable and returns `503` for otherwise authorized lifecycle requests.
+
+For `POST /api/{server}/start` and `POST /api/{server}/stop`, require an operate grant, an empty body, and one `Idempotency-Key` of 1 to 128 visible ASCII characters without spaces. Reject a body or an invalid key with `400`. Send the corresponding request to `/servers/{server}/start` or `/servers/{server}/stop` using the verified actor, permission and server headers, and the validated key. An unavailable checker does not affect lifecycle forwarding. Use a three-second deadline, 64 KiB response limit, dedicated client identity, fixed internal path, and no redirects, proxies or automatic retries.
+
+Verify that a successful router response has the expected server, action and canonical `router-<uuid>` operation ID. Return `202` for new or active work, `200` for a terminal replay, and a relative public `Location`. Send authorized router operation lookups with the full owner-prefixed ID to the control API. On lookup, verify both the returned server and operation ID. Apply current view permission and preserve the router's original-actor or joined-actor rule. Return `404` for an invalid, absent, unauthorized or foreign reference, `409` when the lifecycle transition conflicts with current work or maintenance, and `503` for an unavailable backend or malformed response. Expose only the documented fields and stable reason codes.
+
 ### Initial status service
 
 Start `astro-api serve --config /etc/astro-api/config.json` on the private listener behind the HTTPS ingress. The initial public route is `GET /api/{server}/status`. Use the lowercase DNS-label server ID rules below, including the reserved name `servers`.
