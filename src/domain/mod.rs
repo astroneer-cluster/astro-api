@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub mod lifecycle;
 pub mod management;
 pub mod provisioning;
+pub mod reservations;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
