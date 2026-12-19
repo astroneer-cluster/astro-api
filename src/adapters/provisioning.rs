@@ -230,6 +230,14 @@ impl reservation::Backend for ReservationWorker<'_> {
         self.reservations.reserve(work.id, work.uid, deadline).await
     }
 
+    async fn confirm(
+        &self,
+        work: &ReservationWork<'_>,
+        deadline: Instant,
+    ) -> Result<Option<Reservation>, ReservationError> {
+        self.reservations.confirm(work.id, work.uid, deadline).await
+    }
+
     async fn persist(&self, work: &ReservationWork<'_>, status: Status) -> Result<(), Unavailable> {
         self.registry.patch_status(work, status).await
     }

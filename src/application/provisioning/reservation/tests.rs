@@ -13,6 +13,8 @@ use super::*;
 #[derive(Default)]
 struct FakeBackend {
     reserve_calls: AtomicUsize,
+    confirm_calls: AtomicUsize,
+    observation: Mutex<Option<Result<Option<Reservation>, ReservationError>>>,
     status_conflict: AtomicBool,
     errors: Mutex<Vec<ReservationError>>,
     writes: Mutex<Vec<Value>>,
@@ -30,15 +32,18 @@ impl Backend for FakeBackend {
         if let Some(error) = self.errors.lock().unwrap().pop() {
             return Err(error);
         }
-        Ok(Reservation {
-            slot_id: "direct-factory".to_owned(),
-            ipv4: "192.0.2.1".parse().unwrap(),
-            port: 8777,
-            listener_port: 18777,
-            game_service_port: 8777,
-            advertised_ipv4: "192.0.2.1".parse().unwrap(),
-            route_revision: "sha256:fixture".to_owned(),
-        })
+        Ok(assignment())
+    }
+
+    async fn confirm(
+        &self,
+        work: &ReservationWork<'_>,
+        _deadline: Instant,
+    ) -> Result<Option<Reservation>, ReservationError> {
+        self.confirm_calls.fetch_add(1, Relaxed);
+        assert_eq!(work.id, "factory");
+        assert_eq!(work.uid, "fixture-uid");
+        self.observation.lock().unwrap().take().unwrap_or(Ok(None))
     }
 
     async fn persist(&self, work: &ReservationWork<'_>, status: Status) -> Result<(), Unavailable> {
@@ -51,6 +56,18 @@ impl Backend for FakeBackend {
             .unwrap()
             .push(serde_json::to_value(status).unwrap());
         Ok(())
+    }
+}
+
+fn assignment() -> Reservation {
+    Reservation {
+        slot_id: "direct-factory".to_owned(),
+        ipv4: "192.0.2.1".parse().unwrap(),
+        port: 8777,
+        listener_port: 18777,
+        game_service_port: 8777,
+        advertised_ipv4: "192.0.2.1".parse().unwrap(),
+        route_revision: "sha256:fixture".to_owned(),
     }
 }
 
@@ -192,6 +209,33 @@ async fn distinguishes_expiry_conflicts_exhaustion_and_transient_reads() {
             assert!(writes.is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn preserves_an_expired_confirmed_assignment_without_allocating() {
+    let now = observed();
+    let backend = FakeBackend::default();
+    let registration =
+        serde_json::from_value(registration_json(Some(starting_status(now)))).unwrap();
+    *backend.observation.lock().unwrap() = Some(Err(ReservationError::Unavailable));
+    assert!(reconcile(&backend, &registration, now).await.is_ok());
+    assert!(backend.writes.lock().unwrap().is_empty());
+
+    *backend.observation.lock().unwrap() = Some(Ok(Some(assignment())));
+    assert!(reconcile(&backend, &registration, now).await.is_ok());
+    assert_eq!(backend.reserve_calls.load(Relaxed), 0);
+    assert_eq!(backend.confirm_calls.load(Relaxed), 2);
+    let writes = backend.writes.into_inner().unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["state"], "failed");
+    assert_eq!(writes[0]["stage"], "reserve_endpoint");
+    assert_eq!(writes[0]["errorCode"], "provisioning_timeout");
+    assert_eq!(
+        writes[0]["endpoint"],
+        json!({"ipv4":"192.0.2.1","port":8777})
+    );
+    assert_eq!(writes[0]["routeRevision"], "sha256:fixture");
+    assert_eq!(writes[0]["resourcesPrepared"], false);
 }
 
 #[tokio::test]

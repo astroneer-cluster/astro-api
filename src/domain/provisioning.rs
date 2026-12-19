@@ -278,11 +278,20 @@ impl Status {
         }
     }
 
-    pub(crate) fn reservation_failed(deadline: DateTime<Utc>, error: ErrorCode) -> Self {
+    pub(crate) fn reservation_failed(
+        deadline: DateTime<Utc>,
+        error: ErrorCode,
+        assignment: Option<Reservation>,
+    ) -> Self {
+        let previous = match assignment {
+            Some(assignment) => Self::reserved(deadline, assignment),
+            None => Self::reserving(deadline),
+        };
         Self {
             state: State::Failed,
+            stage: Stage::ReserveEndpoint,
             error_code: Some(error),
-            ..Self::reserving(deadline)
+            ..previous
         }
     }
 

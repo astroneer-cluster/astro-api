@@ -194,6 +194,43 @@ async fn recovers_a_committed_reservation_after_an_ambiguous_reply() {
 }
 
 #[tokio::test]
+async fn read_only_confirmation_keeps_a_deleted_uid_slot_unavailable_to_its_replacement() {
+    let mock = Arc::new(MockConfigMap::new(false, false));
+    let (client, _tmp, task) = mock.clone().serve().await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert_eq!(
+        client.confirm("orphaned-server", "old-uid", deadline).await,
+        Ok(None)
+    );
+    assert_eq!(mock.writes.load(Relaxed), 0);
+
+    let old = client
+        .reserve("orphaned-server", "old-uid", deadline)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.confirm("orphaned-server", "old-uid", deadline).await,
+        Ok(Some(old))
+    );
+    assert_eq!(
+        client.confirm("orphaned-server", "new-uid", deadline).await,
+        Err(ReservationError::ResourceConflict)
+    );
+    assert_eq!(
+        client.reserve("orphaned-server", "new-uid", deadline).await,
+        Err(ReservationError::ResourceConflict)
+    );
+    assert_eq!(mock.writes.load(Relaxed), 1);
+    assert!(matches!(
+        client
+            .reserve("different-server", "different-uid", deadline)
+            .await,
+        Err(ReservationError::NoIngressSlot)
+    ));
+    task.abort();
+}
+
+#[tokio::test]
 async fn reservation_deadline_bounds_a_stalled_config_map_read() {
     let mock = Arc::new(MockConfigMap::new(true, false));
     let (client, _tmp, task) = mock.clone().serve().await;

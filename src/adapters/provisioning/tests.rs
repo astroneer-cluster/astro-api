@@ -84,13 +84,13 @@ async fn encodes_the_collection_page_cursor_as_a_query_value() {
 }
 
 #[tokio::test]
-async fn patches_only_status_and_rejects_a_conflicting_resource_version() {
-    let resource_version = Arc::new(Mutex::new("123"));
+async fn status_patch_rejects_stale_resource_versions_and_recreated_uids() {
+    let identity = Arc::new(Mutex::new(("fixture-uid", "123")));
     let app = Router::new()
         .route(
             &format!("{}/factory/status", collection_path()),
             patch(
-                async |State(current): State<Arc<Mutex<&str>>>,
+                async |State(current): State<Arc<Mutex<(&str, &str)>>>,
                        headers: HeaderMap,
                        Json(value): Json<Value>| {
                     assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
@@ -109,21 +109,23 @@ async fn patches_only_status_and_rejects_a_conflicting_resource_version() {
                     assert_eq!(status["state"], "running");
                     assert_eq!(status["deadline"], "2026-12-20T00:15:00Z");
                     let mut current = current.lock().unwrap();
-                    if value[1]["value"] != *current {
+                    if value[0]["value"] != current.0 || value[1]["value"] != current.1 {
                         return StatusCode::UNPROCESSABLE_ENTITY;
                     }
-                    *current = "456";
+                    current.1 = "456";
                     StatusCode::OK
                 },
             ),
         )
-        .with_state(resource_version.clone());
+        .with_state(identity.clone());
     let (client, _temp_dir, task) = mock_server(app).await;
     let registration = registration();
     let work = registration.reservation_work().unwrap();
     let status = || Status::reserving("2026-12-20T00:15:00Z".parse().unwrap());
     assert!(client.patch_status(&work, status()).await.is_ok());
     assert!(client.patch_status(&work, status()).await.is_err());
-    assert_eq!(*resource_version.lock().unwrap(), "456");
+    *identity.lock().unwrap() = ("new-uid", "123");
+    assert!(client.patch_status(&work, status()).await.is_err());
+    assert_eq!(*identity.lock().unwrap(), ("new-uid", "123"));
     task.abort();
 }
