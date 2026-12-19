@@ -198,17 +198,24 @@ impl Registration {
             return None;
         }
 
-        let deadline = match &self.status {
-            None => None,
+        let phase = match &self.status {
+            None => ReservationPhase::Initialize,
             Some(status)
-                if status.state.active()
-                    && status.stage == Stage::ReserveEndpoint
+                if status.stage == Stage::ReserveEndpoint
                     && status.endpoint.is_none()
                     && status.route_revision.is_none()
                     && !status.resources_prepared
                     && matches!(status.external_join, ExternalJoin::Unverified) =>
             {
-                Some(status.deadline)
+                match (status.state, status.error_code) {
+                    (State::Pending | State::Running, None) => {
+                        ReservationPhase::ReserveUntil(status.deadline)
+                    }
+                    (State::Failed, Some(ErrorCode::ProvisioningTimeout)) => {
+                        ReservationPhase::ConfirmLateAssignment(status.deadline)
+                    }
+                    _ => return None,
+                }
             }
             Some(_) => return None,
         };
@@ -216,7 +223,7 @@ impl Registration {
             id,
             uid,
             resource_version,
-            deadline,
+            phase,
         })
     }
 
@@ -249,7 +256,14 @@ pub(crate) struct ReservationWork<'a> {
     pub id: &'a str,
     pub uid: &'a str,
     pub resource_version: &'a str,
-    pub deadline: Option<DateTime<Utc>>,
+    pub phase: ReservationPhase,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReservationPhase {
+    Initialize,
+    ReserveUntil(DateTime<Utc>),
+    ConfirmLateAssignment(DateTime<Utc>),
 }
 
 impl Status {

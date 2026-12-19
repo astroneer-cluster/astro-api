@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::domain::{
-    provisioning::{ErrorCode, Registration, ReservationWork, Status},
+    provisioning::{ErrorCode, Registration, ReservationPhase, ReservationWork, Status},
     reservations::{Reservation, ReservationError},
 };
 
@@ -39,22 +39,27 @@ pub(crate) async fn reconcile(
     let Some(work) = registration.reservation_work() else {
         return Ok(());
     };
-    let Some(deadline) = work.deadline else {
-        let deadline = observed_at
-            .checked_add_signed(TimeDelta::minutes(15))
-            .ok_or(Unavailable)?;
-        return backend.persist(&work, Status::reserving(deadline)).await;
+    let (deadline, repair) = match work.phase {
+        ReservationPhase::Initialize => {
+            let deadline = observed_at
+                .checked_add_signed(TimeDelta::minutes(15))
+                .ok_or(Unavailable)?;
+            return backend.persist(&work, Status::reserving(deadline)).await;
+        }
+        ReservationPhase::ReserveUntil(deadline) => (deadline, false),
+        ReservationPhase::ConfirmLateAssignment(deadline) => (deadline, true),
     };
     let remaining = (deadline - observed_at).to_std().unwrap_or_default();
-    if remaining.is_zero() {
+    if repair || remaining.is_zero() {
         let observation = backend
             .confirm(&work, Instant::now() + ATTEMPT_TIMEOUT)
             .await;
         let status = match observation {
+            Ok(None) if repair => return Ok(()),
             Ok(assignment) => {
                 Status::reservation_failed(deadline, ErrorCode::ProvisioningTimeout, assignment)
             }
-            Err(ReservationError::ResourceConflict) => {
+            Err(ReservationError::ResourceConflict) if !repair => {
                 Status::reservation_failed(deadline, ErrorCode::ResourceConflict, None)
             }
             Err(_) => return Ok(()),

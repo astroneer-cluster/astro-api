@@ -239,6 +239,45 @@ async fn preserves_an_expired_confirmed_assignment_without_allocating() {
 }
 
 #[tokio::test]
+async fn attaches_an_assignment_committed_after_the_failed_timeout_status() {
+    let now = observed();
+    let backend = FakeBackend::default();
+    let registration =
+        serde_json::from_value(registration_json(Some(starting_status(now)))).unwrap();
+    assert!(reconcile(&backend, &registration, now).await.is_ok());
+    let failed = backend.writes.lock().unwrap()[0].clone();
+    assert_eq!(failed["errorCode"], "provisioning_timeout");
+    assert!(failed["endpoint"].is_null());
+    let terminal = serde_json::from_value(registration_json(Some(failed.clone()))).unwrap();
+
+    let observed_later = now + TimeDelta::seconds(5);
+    assert!(reconcile(&backend, &terminal, observed_later).await.is_ok());
+    assert_eq!(backend.writes.lock().unwrap().len(), 1);
+
+    *backend.observation.lock().unwrap() = Some(Ok(Some(assignment())));
+    assert!(reconcile(&backend, &terminal, observed_later).await.is_ok());
+    let writes = backend.writes.into_inner().unwrap();
+    assert_eq!(writes.len(), 2);
+    for field in [
+        "state",
+        "stage",
+        "errorCode",
+        "deadline",
+        "resourcesPrepared",
+        "externalJoin",
+    ] {
+        assert_eq!(writes[1][field], failed[field], "{field} changed");
+    }
+    assert_eq!(
+        writes[1]["endpoint"],
+        json!({"ipv4":"192.0.2.1","port":8777})
+    );
+    assert_eq!(writes[1]["routeRevision"], "sha256:fixture");
+    assert_eq!(backend.reserve_calls.load(Relaxed), 0);
+    assert_eq!(backend.confirm_calls.load(Relaxed), 3);
+}
+
+#[tokio::test]
 async fn skips_invalid_deleted_and_unversioned_registrations() {
     let now = observed();
     for (field, value) in [
