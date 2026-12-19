@@ -74,7 +74,12 @@ impl V2Inventory {
                     .as_deref()
                     .is_none_or(|id| tunnels.insert(id))
                 && slot.owner.as_ref().is_none_or(|owner| {
-                    owner.valid_unique(slot.game_service_port, &mut owner_ids, &mut owner_uids)
+                    owner.valid_unique(
+                        matches!(slot.ingress, Ingress::Playit)
+                            || slot.game_service_port == PUBLIC_GAME_PORT,
+                        &mut owner_ids,
+                        &mut owner_uids,
+                    )
                 })
         })
     }
@@ -113,7 +118,11 @@ impl Slot {
             && match (&self.ingress, self.tunnel_id.as_deref()) {
                 (Ingress::Direct, None) => self.port == PUBLIC_GAME_PORT,
                 (Ingress::Playit, Some(tunnel)) => {
-                    canonical_uuid(tunnel) && Uuid::parse_str(tunnel).is_ok_and(|id| !id.is_nil())
+                    self.origin_service_port == self.port
+                        && self.listener_port == self.port
+                        && self.game_service_port == self.port
+                        && canonical_uuid(tunnel)
+                        && Uuid::parse_str(tunnel).is_ok_and(|id| !id.is_nil())
                 }
                 _ => false,
             }

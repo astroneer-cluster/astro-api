@@ -168,15 +168,13 @@ impl Inventory {
 impl Owner {
     fn valid_unique<'a>(
         &'a self,
-        game_service_port: u16,
+        legacy_port_allowed: bool,
         ids: &mut HashSet<&'a str>,
         uids: &mut HashSet<&'a str>,
     ) -> bool {
         match self {
             Self::Legacy { server_id } => {
-                game_service_port == PUBLIC_GAME_PORT
-                    && valid_server_id(server_id)
-                    && ids.insert(server_id)
+                legacy_port_allowed && valid_server_id(server_id) && ids.insert(server_id)
             }
             Self::Registration { server_id, uid } => {
                 valid_registration_owner(server_id, uid)
@@ -223,7 +221,11 @@ impl V1Inventory {
                 && slot.game_service_port != 0
                 && slot.advertised_ipv4 == slot.ipv4
                 && slot.owner.as_ref().is_none_or(|owner| {
-                    owner.valid_unique(slot.game_service_port, &mut owner_ids, &mut owner_uids)
+                    owner.valid_unique(
+                        slot.game_service_port == PUBLIC_GAME_PORT,
+                        &mut owner_ids,
+                        &mut owner_uids,
+                    )
                 })
         })
     }
@@ -300,10 +302,11 @@ mod tests {
         assert!(!changed);
         assert_eq!(reservation.slot_id, "slot-03");
         assert_eq!(reservation.port, 35769);
-        assert_eq!(reservation.game_service_port, 8778);
+        assert_eq!(reservation.game_service_port, 35769);
+        assert_eq!(reservation.listener_port, 35769);
         assert_eq!(
             reservation.route_revision,
-            "sha256:fab33c749ce1cb8ec352164d3ff82f4eb21d4685c6a0cbf3a931b608f66f2c2e"
+            "sha256:58996174fa49988129b2eea84abb7183d2a5d6d31a5da8612d04ed2473145c8a"
         );
         assert_eq!(
             inventory.claim("contract-test", "other-uid").unwrap_err(),
@@ -316,12 +319,54 @@ mod tests {
     }
 
     #[test]
+    fn requires_the_public_game_port_through_each_playit_hop() {
+        let valid: serde_json::Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        assert!(Inventory::parse(&valid.to_string()).is_ok());
+        for field in [
+            "originServicePort",
+            "listenerPort",
+            "gameServicePort",
+            "gamePodPort",
+            "advertisedPort",
+        ] {
+            let mut mismatch = valid.clone();
+            mismatch["slots"][3][field] = serde_json::json!(35999);
+            assert!(
+                matches!(
+                    Inventory::parse(&mismatch.to_string()),
+                    Err(ReservationError::InvalidInventory)
+                ),
+                "accepted different Playit {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_legacy_playit_origins_on_the_public_port_but_does_not_reassign_them() {
+        let mut fixture: serde_json::Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        fixture["slots"][3]["owner"] = serde_json::json!({
+            "kind": "legacy",
+            "serverId": "legacy-playit"
+        });
+        let mut inventory = Inventory::parse(&fixture.to_string()).unwrap();
+        assert_eq!(
+            inventory.claim("legacy-playit", "new-uid").unwrap_err(),
+            ReservationError::ResourceConflict
+        );
+        fixture["slots"][0]["gameServicePort"] = serde_json::json!(35769);
+        assert!(matches!(
+            Inventory::parse(&fixture.to_string()),
+            Err(ReservationError::InvalidInventory)
+        ));
+    }
+
+    #[test]
     fn rejects_invalid_v2_port_mappings_and_duplicate_endpoints() {
         let valid: serde_json::Value = serde_json::from_str(V2_FIXTURE).unwrap();
         let invalid_values = [
             ("/slots/3/port", serde_json::json!(35769)),
-            ("/slots/3/listenerPort", serde_json::json!(18779)),
-            ("/slots/3/originService", serde_json::json!("slot-03-relay")),
+            ("/slots/1/listenerPort", serde_json::json!(18777)),
+            ("/slots/1/originService", serde_json::json!("factory-relay")),
             (
                 "/slots/3/originService",
                 serde_json::json!("test.astro-router.svc"),
@@ -360,9 +405,8 @@ mod tests {
         }
 
         let mut duplicate = valid;
-        for field in ["port", "gamePodPort", "advertisedPort"] {
-            duplicate["slots"][3][field] = serde_json::json!(35769);
-        }
+        duplicate["slots"][1]["ipv4"] = serde_json::json!("192.0.2.1");
+        duplicate["slots"][1]["advertisedIpv4"] = duplicate["slots"][1]["ipv4"].clone();
         assert!(matches!(
             Inventory::parse(&duplicate.to_string()),
             Err(ReservationError::InvalidInventory)
