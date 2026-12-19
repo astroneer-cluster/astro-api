@@ -39,7 +39,8 @@ use self::{
     checker::{CheckerClient, CheckerError, MAX_ACTION_BYTES},
     config::Settings,
     internal::Scope,
-    provisioning::KubernetesRegistry,
+    provisioning::{KubernetesRegistry, ReservationWorker},
+    reservations::Reservations,
     router::{RouterClient, RouterError},
 };
 
@@ -111,6 +112,12 @@ impl App {
 
 pub async fn serve(config: &Path) -> Result<(), &'static str> {
     let settings = Settings::load(config)?;
+    let reservations = settings
+        .provisioning
+        .as_ref()
+        .is_some_and(|config| config.reserve_endpoints)
+        .then(Reservations::in_cluster)
+        .transpose()?;
     let app = Arc::new(App {
         registry: settings.registry,
         credentials: settings.credentials,
@@ -151,14 +158,33 @@ pub async fn serve(config: &Path) -> Result<(), &'static str> {
         .fallback(not_found)
         .method_not_allowed_fallback(unsupported_method)
         .layer(DefaultBodyLimit::max(MAX_ACTION_BYTES))
-        .with_state(app);
+        .with_state(app.clone());
     let listener = TcpListener::bind(settings.listen)
         .await
         .map_err(|_| "cannot bind API listener")?;
-    axum::serve(listener, routes)
-        .with_graceful_shutdown(shutdown_signal()?)
+    let shutdown = shutdown_signal()?;
+    let worker = reservations.map(|reservations| {
+        tokio::spawn(async move {
+            if let Some(registry) = &app.provisioning {
+                ReservationWorker::new(registry, &reservations).run().await;
+            }
+        })
+    });
+    let stop_worker = worker.as_ref().map(tokio::task::JoinHandle::abort_handle);
+    let result = axum::serve(listener, routes)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            if let Some(worker) = stop_worker {
+                worker.abort();
+            }
+        })
         .await
-        .map_err(|_| "API listener stopped with an error")
+        .map_err(|_| "API listener stopped with an error");
+    if let Some(worker) = worker {
+        worker.abort();
+        let _ = worker.await;
+    }
+    result
 }
 
 fn shutdown_signal() -> Result<impl Future<Output = ()>, &'static str> {

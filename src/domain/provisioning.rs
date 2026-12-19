@@ -4,7 +4,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{management::canonical_uuid, valid_caller_id, valid_server_id};
+use super::{
+    management::canonical_uuid,
+    reservations::{Reservation, valid_registration_owner},
+    valid_caller_id, valid_server_id,
+};
 
 pub const GROUP_VERSION: &str = "games.astroneer-cluster.github.io/v1alpha1";
 pub const NAMESPACE: &str = "astro-servers";
@@ -27,11 +31,16 @@ pub struct Registration {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Metadata {
     pub name: String,
     namespace: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deletion_timestamp: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -47,11 +56,10 @@ pub struct Specification {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Status {
+pub(crate) struct Status {
     state: State,
     stage: Stage,
-    #[serde(rename = "deadline")]
-    _deadline: DateTime<Utc>,
+    deadline: DateTime<Utc>,
     endpoint: Option<Endpoint>,
     route_revision: Option<String>,
     #[serde(default)]
@@ -101,7 +109,7 @@ enum ExternalJoin {
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum ErrorCode {
+pub(crate) enum ErrorCode {
     NoIngressSlot,
     ResourceConflict,
     AdmissionDenied,
@@ -136,6 +144,8 @@ impl Registration {
                 name: server_id.to_owned(),
                 namespace: NAMESPACE.to_owned(),
                 uid: None,
+                resource_version: None,
+                deletion_timestamp: None,
             },
             spec: Specification {
                 server_id: server_id.to_owned(),
@@ -176,6 +186,47 @@ impl Registration {
             && self.status.as_ref().is_none_or(Status::valid)
     }
 
+    pub(crate) fn reservation_work(&self) -> Option<ReservationWork<'_>> {
+        let id = &self.metadata.name;
+        let uid = self.metadata.uid.as_deref()?;
+        let resource_version = self.metadata.resource_version.as_deref()?;
+        if resource_version.trim().is_empty()
+            || self.metadata.deletion_timestamp.is_some()
+            || !self.valid_for(id)
+            || !valid_registration_owner(id, uid)
+        {
+            return None;
+        }
+
+        let phase = match &self.status {
+            None => ReservationPhase::Initialize,
+            Some(status)
+                if status.stage == Stage::ReserveEndpoint
+                    && status.endpoint.is_none()
+                    && status.route_revision.is_none()
+                    && !status.resources_prepared
+                    && matches!(status.external_join, ExternalJoin::Unverified) =>
+            {
+                match (status.state, status.error_code) {
+                    (State::Pending | State::Running, None) => {
+                        ReservationPhase::ReserveUntil(status.deadline)
+                    }
+                    (State::Failed, Some(ErrorCode::ProvisioningTimeout)) => {
+                        ReservationPhase::ConfirmLateAssignment(status.deadline)
+                    }
+                    _ => return None,
+                }
+            }
+            Some(_) => return None,
+        };
+        Some(ReservationWork {
+            id,
+            uid,
+            resource_version,
+            phase,
+        })
+    }
+
     pub fn succeeded(&self) -> bool {
         self.status
             .as_ref()
@@ -201,7 +252,63 @@ impl Registration {
     }
 }
 
+pub(crate) struct ReservationWork<'a> {
+    pub id: &'a str,
+    pub uid: &'a str,
+    pub resource_version: &'a str,
+    pub phase: ReservationPhase,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReservationPhase {
+    Initialize,
+    ReserveUntil(DateTime<Utc>),
+    ConfirmLateAssignment(DateTime<Utc>),
+}
+
 impl Status {
+    pub(crate) fn reserving(deadline: DateTime<Utc>) -> Self {
+        Self {
+            state: State::Running,
+            stage: Stage::ReserveEndpoint,
+            deadline,
+            endpoint: None,
+            route_revision: None,
+            resources_prepared: false,
+            error_code: None,
+            external_join: ExternalJoin::Unverified,
+        }
+    }
+
+    pub(crate) fn reserved(deadline: DateTime<Utc>, assignment: Reservation) -> Self {
+        Self {
+            stage: Stage::PrepareResources,
+            endpoint: Some(Endpoint {
+                ipv4: assignment.ipv4,
+                port: assignment.port,
+            }),
+            route_revision: Some(assignment.route_revision),
+            ..Self::reserving(deadline)
+        }
+    }
+
+    pub(crate) fn reservation_failed(
+        deadline: DateTime<Utc>,
+        error: ErrorCode,
+        assignment: Option<Reservation>,
+    ) -> Self {
+        let previous = match assignment {
+            Some(assignment) => Self::reserved(deadline, assignment),
+            None => Self::reserving(deadline),
+        };
+        Self {
+            state: State::Failed,
+            stage: Stage::ReserveEndpoint,
+            error_code: Some(error),
+            ..previous
+        }
+    }
+
     fn valid(&self) -> bool {
         self.endpoint.is_none_or(|endpoint| endpoint.port != 0)
             && self

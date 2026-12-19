@@ -150,8 +150,21 @@ impl Inventory {
         match self {
             Self::V1(inventory) => inventory.claim(server_id, uid),
             Self::V2(inventory) => inventory
-                .existing_reservation(server_id, uid)
-                .map(|reservation| (reservation, false)),
+                .confirmed(server_id, uid)?
+                .map(|reservation| (reservation, false))
+                // Keep allocation disabled until readers and the inventory migration are ready.
+                .ok_or(ReservationError::Unavailable),
+        }
+    }
+
+    pub(crate) fn confirmed(
+        &self,
+        server_id: &str,
+        uid: &str,
+    ) -> Result<Option<Reservation>, ReservationError> {
+        match self {
+            Self::V1(inventory) => inventory.confirmed(server_id, uid),
+            Self::V2(inventory) => inventory.confirmed(server_id, uid),
         }
     }
 
@@ -230,17 +243,28 @@ impl V1Inventory {
         })
     }
 
+    fn confirmed(
+        &self,
+        server_id: &str,
+        uid: &str,
+    ) -> Result<Option<Reservation>, ReservationError> {
+        for slot in &self.slots {
+            if let Some(owner) = &slot.owner
+                && owner.matches_request(server_id, uid)?
+            {
+                return Ok(Some(slot.reservation(server_id, uid)));
+            }
+        }
+        Ok(None)
+    }
+
     fn claim(
         &mut self,
         server_id: &str,
         uid: &str,
     ) -> Result<(Reservation, bool), ReservationError> {
-        for slot in &self.slots {
-            if let Some(owner) = &slot.owner
-                && owner.matches_request(server_id, uid)?
-            {
-                return Ok((slot.reservation(server_id, uid), false));
-            }
+        if let Some(reservation) = self.confirmed(server_id, uid)? {
+            return Ok((reservation, false));
         }
         let slot = self
             .slots

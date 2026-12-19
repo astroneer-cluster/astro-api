@@ -82,6 +82,8 @@ enum ClusterPermission {
 #[serde(deny_unknown_fields)]
 pub(super) struct ProvisioningConfig {
     pub template_revision: String,
+    #[serde(default)]
+    pub reserve_endpoints: bool,
 }
 
 pub(super) struct Settings {
@@ -185,4 +187,20 @@ fn https_origin(value: &str) -> Option<Url> {
         return None;
     }
     Some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservation_worker_is_disabled_unless_explicitly_selected() {
+        let compatible: ProvisioningConfig =
+            serde_json::from_str(r#"{"template_revision":"approved-v1"}"#).unwrap();
+        assert!(!compatible.reserve_endpoints);
+        let enabled: ProvisioningConfig =
+            serde_json::from_str(r#"{"template_revision":"approved-v1","reserve_endpoints":true}"#)
+                .unwrap();
+        assert!(enabled.reserve_endpoints);
+    }
 }

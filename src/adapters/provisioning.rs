@@ -1,13 +1,49 @@
-use reqwest::{Method, RequestBuilder, StatusCode, header};
-
-use crate::{
-    application::provisioning::{CreateError, Registry, Unavailable},
-    domain::provisioning::{GROUP_VERSION, NAMESPACE, Registration},
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant, SystemTime},
 };
 
-use super::{config::ProvisioningConfig, internal::read_json, kubernetes::KubernetesClient};
+use reqwest::{Method, RequestBuilder, StatusCode, header};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::time::{MissedTickBehavior, interval};
+
+use crate::{
+    application::provisioning::{CreateError, Registry, Unavailable, reservation},
+    domain::{
+        provisioning::{GROUP_VERSION, NAMESPACE, Registration, ReservationWork, Status},
+        reservations::{Reservation, ReservationError},
+        valid_server_id,
+    },
+};
+
+use super::{
+    config::ProvisioningConfig, internal::read_json, kubernetes::KubernetesClient,
+    reservations::Reservations,
+};
 
 const MAX_REGISTRATION_BYTES: usize = 256 * 1024;
+const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+const PAGE_LIMIT: &str = "32";
+
+fn collection_path() -> String {
+    format!("/apis/{GROUP_VERSION}/namespaces/{NAMESPACE}/astroneerservers")
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegistrationPage {
+    api_version: String,
+    kind: String,
+    metadata: PageMetadata,
+    items: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct PageMetadata {
+    #[serde(rename = "continue")]
+    continuation: Option<String>,
+}
 
 pub(super) struct KubernetesRegistry {
     client: KubernetesClient,
@@ -27,9 +63,9 @@ impl KubernetesRegistry {
         method: Method,
         name: Option<&str>,
     ) -> Result<RequestBuilder, Unavailable> {
-        let mut path = format!("/apis/{GROUP_VERSION}/namespaces/{NAMESPACE}/astroneerservers");
+        let mut path = collection_path();
         if let Some(name) = name {
-            if !crate::domain::valid_server_id(name) {
+            if !valid_server_id(name) {
                 return Err(Unavailable);
             }
             path.push('/');
@@ -39,6 +75,63 @@ impl KubernetesRegistry {
             .request(method, &path)
             .await
             .map_err(|_| Unavailable)
+    }
+
+    async fn list_page(&self, continuation: &str) -> Result<RegistrationPage, Unavailable> {
+        let first_page = [("limit", PAGE_LIMIT)];
+        let next_page = [("limit", PAGE_LIMIT), ("continue", continuation)];
+        let query = if continuation.is_empty() {
+            &first_page[..]
+        } else {
+            &next_page
+        };
+        let response = self
+            .client
+            .request_with_query(Method::GET, &collection_path(), query)
+            .await
+            .map_err(|_| Unavailable)?
+            .send()
+            .await
+            .map_err(|_| Unavailable)?;
+        if response.status() != StatusCode::OK {
+            return Err(Unavailable);
+        }
+        let page: RegistrationPage = read_json(response, MAX_PAGE_BYTES)
+            .await
+            .ok_or(Unavailable)?;
+        if page.api_version != GROUP_VERSION || page.kind != "AstroneerServerList" {
+            return Err(Unavailable);
+        }
+        Ok(page)
+    }
+
+    async fn patch_status(
+        &self,
+        work: &ReservationWork<'_>,
+        status: Status,
+    ) -> Result<(), Unavailable> {
+        let url_path = format!("{}/{}/status", collection_path(), work.id);
+        let response = self
+            .client
+            .request(Method::PATCH, &url_path)
+            .await
+            .map_err(|_| Unavailable)?
+            .header(header::CONTENT_TYPE, "application/json-patch+json")
+            .body(
+                serde_json::to_vec(&json!([
+                    {"op": "test", "path": "/metadata/uid", "value": work.uid},
+                    {"op": "test", "path": "/metadata/resourceVersion", "value": work.resource_version},
+                    {"op": "add", "path": "/status", "value": status},
+                ]))
+                .map_err(|_| Unavailable)?,
+            )
+            .send()
+            .await
+            .map_err(|_| Unavailable)?;
+        if response.status() != StatusCode::OK {
+            return Err(Unavailable);
+        }
+        Ok(())
     }
 }
 
@@ -83,3 +176,72 @@ impl Registry for KubernetesRegistry {
         }
     }
 }
+
+pub(super) struct ReservationWorker<'a> {
+    registry: &'a KubernetesRegistry,
+    reservations: &'a Reservations,
+}
+
+impl<'a> ReservationWorker<'a> {
+    pub(super) fn new(registry: &'a KubernetesRegistry, reservations: &'a Reservations) -> Self {
+        Self {
+            registry,
+            reservations,
+        }
+    }
+
+    pub(super) async fn run(self) {
+        let mut poll = interval(Duration::from_secs(2));
+        poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            poll.tick().await;
+            let _ = self.pass().await;
+        }
+    }
+
+    async fn pass(&self) -> Result<(), Unavailable> {
+        let mut continuation = String::new();
+        let mut visited = HashSet::new();
+        loop {
+            let page = self.registry.list_page(&continuation).await?;
+            for item in page.items {
+                if let Ok(registration) = serde_json::from_value::<Registration>(item) {
+                    let _ =
+                        reservation::reconcile(self, &registration, SystemTime::now().into()).await;
+                }
+            }
+            let Some(next) = page.metadata.continuation.filter(|value| !value.is_empty()) else {
+                return Ok(());
+            };
+            if !visited.insert(next.clone()) {
+                return Err(Unavailable);
+            }
+            continuation = next;
+        }
+    }
+}
+
+impl reservation::Backend for ReservationWorker<'_> {
+    async fn reserve(
+        &self,
+        work: &ReservationWork<'_>,
+        deadline: Instant,
+    ) -> Result<Reservation, ReservationError> {
+        self.reservations.reserve(work.id, work.uid, deadline).await
+    }
+
+    async fn confirm(
+        &self,
+        work: &ReservationWork<'_>,
+        deadline: Instant,
+    ) -> Result<Option<Reservation>, ReservationError> {
+        self.reservations.confirm(work.id, work.uid, deadline).await
+    }
+
+    async fn persist(&self, work: &ReservationWork<'_>, status: Status) -> Result<(), Unavailable> {
+        self.registry.patch_status(work, status).await
+    }
+}
+
+#[cfg(test)]
+mod tests;

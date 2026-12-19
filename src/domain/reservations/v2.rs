@@ -84,20 +84,19 @@ impl V2Inventory {
         })
     }
 
-    pub(super) fn existing_reservation(
+    pub(super) fn confirmed(
         &self,
         server_id: &str,
         uid: &str,
-    ) -> Result<Reservation, ReservationError> {
+    ) -> Result<Option<Reservation>, ReservationError> {
         for slot in &self.slots {
             if let Some(owner) = &slot.owner
                 && owner.matches_request(server_id, uid)?
             {
-                return Ok(slot.reservation(server_id, uid));
+                return Ok(Some(slot.reservation(server_id, uid)));
             }
         }
-        // Keep allocation disabled until readers and the inventory migration are ready.
-        Err(ReservationError::Unavailable)
+        Ok(None)
     }
 }
 

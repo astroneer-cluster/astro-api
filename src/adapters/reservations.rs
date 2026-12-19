@@ -31,16 +31,26 @@ impl Reservations {
         uid: &str,
         deadline: Instant,
     ) -> Result<Reservation, ReservationError> {
-        if !valid_registration_owner(server_id, uid) {
-            return Err(ReservationError::InvalidRegistration);
-        }
-        if Instant::now() >= deadline {
-            return Err(ReservationError::DeadlineExceeded);
-        }
+        validate_request(server_id, uid, deadline)?;
         tokio::time::timeout_at(
             deadline.into(),
             self.reserve_before_deadline(server_id, uid),
         )
+        .await
+        .map_err(|_| ReservationError::DeadlineExceeded)?
+    }
+
+    pub(super) async fn confirm(
+        &self,
+        server_id: &str,
+        uid: &str,
+        deadline: Instant,
+    ) -> Result<Option<Reservation>, ReservationError> {
+        validate_request(server_id, uid, deadline)?;
+        tokio::time::timeout_at(deadline.into(), async {
+            let document = self.read().await?;
+            parse_inventory(&document)?.confirmed(server_id, uid)
+        })
         .await
         .map_err(|_| ReservationError::DeadlineExceeded)?
     }
@@ -53,10 +63,7 @@ impl Reservations {
         let mut retry_delay = Duration::from_millis(25);
         loop {
             let mut document = self.read().await?;
-            let mut inventory = document["data"][INVENTORY_KEY]
-                .as_str()
-                .ok_or(ReservationError::InvalidInventory)
-                .and_then(Inventory::parse)?;
+            let mut inventory = parse_inventory(&document)?;
             let (reservation, requires_update) = inventory.claim(server_id, uid)?;
             if !requires_update {
                 return Ok(reservation);
@@ -124,6 +131,23 @@ impl Reservations {
             _ => Ok(()),
         }
     }
+}
+
+fn validate_request(server_id: &str, uid: &str, deadline: Instant) -> Result<(), ReservationError> {
+    if !valid_registration_owner(server_id, uid) {
+        return Err(ReservationError::InvalidRegistration);
+    }
+    if Instant::now() >= deadline {
+        return Err(ReservationError::DeadlineExceeded);
+    }
+    Ok(())
+}
+
+fn parse_inventory(document: &Value) -> Result<Inventory, ReservationError> {
+    document["data"][INVENTORY_KEY]
+        .as_str()
+        .ok_or(ReservationError::InvalidInventory)
+        .and_then(Inventory::parse)
 }
 
 #[cfg(test)]
