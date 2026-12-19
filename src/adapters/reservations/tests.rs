@@ -23,6 +23,7 @@ const FIXTURE: &str = include_str!("../../../tests/fixtures/reservations.json");
 struct MockConfigMap {
     document: Mutex<Value>,
     reads: AtomicUsize,
+    writes: AtomicUsize,
     stale_writes: AtomicUsize,
     first_reads: Option<Barrier>,
     lose_response: AtomicBool,
@@ -41,6 +42,7 @@ impl MockConfigMap {
                 "data": {"reservations.json": FIXTURE, "other": "preserved"}
             })),
             reads: 0.into(),
+            writes: 0.into(),
             stale_writes: 0.into(),
             first_reads: race.then(|| Barrier::new(2)),
             lose_response: lose_response.into(),
@@ -90,6 +92,7 @@ async fn write(
     Json(mut update): Json<Value>,
 ) -> impl IntoResponse {
     assert_eq!(headers["authorization"], "Bearer fixture-token");
+    state.writes.fetch_add(1, Relaxed);
     let mut current = state.document.lock().unwrap();
     if current["metadata"]["resourceVersion"] != update["metadata"]["resourceVersion"] {
         state.stale_writes.fetch_add(1, Relaxed);
@@ -102,6 +105,21 @@ async fn write(
     } else {
         StatusCode::OK
     }
+}
+
+#[tokio::test]
+async fn rejects_a_positional_slot_without_updating_kubernetes() {
+    let mock = Arc::new(MockConfigMap::new(false, false));
+    mock.document.lock().unwrap()["data"]["reservations.json"] =
+        json!(r#"{"version":1,"slots":[["slot-a","192.0.2.9",8777,18779,8777,"192.0.2.9"]]}"#);
+    let (client, _tmp, task) = mock.clone().serve().await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let result = client.reserve("new-server", "uid-new", deadline).await;
+    assert_eq!(
+        (result, mock.writes.load(Relaxed)),
+        (Err(ReservationError::InvalidInventory), 0),
+    );
+    task.abort();
 }
 
 #[tokio::test]

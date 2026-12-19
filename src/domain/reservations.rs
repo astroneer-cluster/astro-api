@@ -1,6 +1,9 @@
-use std::{collections::HashSet, net::Ipv4Addr};
+use std::{collections::HashSet, fmt, marker::PhantomData, net::Ipv4Addr};
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use sha2::{Digest, Sha256};
 
 use super::valid_server_id;
@@ -32,6 +35,7 @@ pub struct Reservation {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Inventory {
     version: u16,
+    #[serde(deserialize_with = "read_slots")]
     slots: Vec<Slot>,
 }
 
@@ -64,8 +68,36 @@ enum Owner {
     Registration { server_id: String, uid: String },
 }
 
+// Restrict the encoding to maps while keeping Serde's field validation on the original entries.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+fn read_slots<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Slot>, D::Error> {
+    Vec::<Object<Slot>>::deserialize(deserializer)
+        .map(|slots| slots.into_iter().map(|Object(slot)| slot).collect())
+}
+
 fn read_owner<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Owner>, D::Error> {
-    Owner::deserialize(deserializer).map(Some)
+    Object::<Owner>::deserialize(deserializer).map(|Object(owner)| Some(owner))
 }
 
 pub(crate) fn valid_registration_owner(server_id: &str, uid: &str) -> bool {
@@ -78,7 +110,7 @@ fn valid_uid(uid: &str) -> bool {
 
 impl Inventory {
     pub(crate) fn parse(contents: &str) -> Result<Self, ReservationError> {
-        let inventory: Self =
+        let Object(inventory): Object<Self> =
             serde_json::from_str(contents).map_err(|_| ReservationError::InvalidInventory)?;
         if inventory.version != 1 || !inventory.valid_slots() {
             return Err(ReservationError::InvalidInventory);
@@ -244,6 +276,77 @@ mod tests {
                     Err(ReservationError::InvalidInventory)
                 ),
                 "{pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn requires_objects_for_inventory_slots_and_owners() {
+        let malformed = [
+            ("inventory", r#"[1,[]]"#),
+            (
+                "slot",
+                r#"{"version":1,"slots":[["slot-a","192.0.2.9",8777,18779,8777,"192.0.2.9"]]}"#,
+            ),
+            (
+                "owner",
+                r#"{"version":1,"slots":[{"id":"slot-a","ipv4":"192.0.2.9","port":8777,"listenerPort":18779,"gameServicePort":8777,"advertisedIpv4":"192.0.2.9","owner":["legacy","world"]}]}"#,
+            ),
+        ];
+        let accepted: Vec<_> = malformed
+            .iter()
+            .filter_map(|(level, inventory)| Inventory::parse(inventory).is_ok().then_some(level))
+            .collect();
+        assert!(
+            accepted.is_empty(),
+            "accepted non-object values at {accepted:?}"
+        );
+    }
+
+    #[test]
+    fn still_rejects_duplicate_unknown_and_missing_object_fields() {
+        let slot = FIXTURE.replacen(
+            r#""id": "slot-01","#,
+            r#""id": "slot-01", "id": "slot-01","#,
+            1,
+        );
+        let duplicate_kind = FIXTURE.replacen(
+            r#""kind": "legacy","#,
+            r#""kind": "legacy", "kind": "legacy","#,
+            1,
+        );
+        let duplicate_owner_id = FIXTURE.replacen(
+            r#""serverId": "factory""#,
+            r#""serverId": "factory", "serverId": "factory""#,
+            1,
+        );
+        let malformed = [
+            r#"{"version":1,"version":1,"slots":[]}"#.to_owned(),
+            r#"{"version":1,"slots":[],"unexpected":true}"#.to_owned(),
+            r#"{"version":1}"#.to_owned(),
+            slot,
+            FIXTURE.replacen(
+                r#""port": 8777,"#,
+                r#""unexpected": true, "port": 8777,"#,
+                1,
+            ),
+            FIXTURE.replacen(r#""port": 8777,"#, "", 1),
+            duplicate_kind,
+            duplicate_owner_id,
+            FIXTURE.replacen(
+                r#""serverId": "factory""#,
+                r#""serverId": "factory", "unexpected": true"#,
+                1,
+            ),
+            FIXTURE.replacen(r#", "serverId": "factory""#, "", 1),
+        ];
+        for (index, inventory) in malformed.iter().enumerate() {
+            assert!(
+                matches!(
+                    Inventory::parse(inventory),
+                    Err(ReservationError::InvalidInventory)
+                ),
+                "accepted malformed object fixture {index}",
             );
         }
     }
