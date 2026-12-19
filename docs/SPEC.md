@@ -77,7 +77,7 @@ The intake fixture must exercise an unknown or legacy server ID, malformed reque
 
 The `202` and `200` create responses return the operation and use `Location: /api/{server}/operations/{id}`. For an `api-<UUID>` ID, authorize the lookup using the original creator's current `servers:create` permission or the caller's per-server view permission. Resolve the operation using both the server ID and operation ID. An operation belonging to a different server returns `404`. The authorized lookup returns `200` and the current operation even before the game Pod or checker Service exists.
 
-Include `server_id`, `operation_id`, `state`, and the current `stage` when available. Report `pending` when the request is durably accepted, `running` during reconciliation, and `succeeded` or `failed` when the operation ends. Include `endpoint` once reserved, with `ipv4` and the numeric `port` `8777`. Include `error.code` on failure and omit credentials and raw Kubernetes errors. Report external game join verification in `external_join`, which starts as `unverified`.
+Include `server_id`, `operation_id`, `state`, and the current `stage` when available. Report `pending` when the request is durably accepted, `running` during reconciliation, and `succeeded` or `failed` when the operation ends. Include `endpoint` once reserved, with `ipv4` and a numeric UDP `port` between 1 and 65535. Version 1 assignments retain port 8777. Include `error.code` on failure and omit credentials and raw Kubernetes errors. Report external game join verification in `external_join`, which starts as `unverified`.
 
 ```http
 HTTP/1.1 202 Accepted
@@ -104,6 +104,8 @@ Location: /api/factory/operations/api-550e8400-e29b-41d4-a716-446655440000
 #### Endpoint reservation
 
 Read and validate the named ConfigMap according to the [shared inventory v1 contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#endpoint-reservation-inventory-v1). Supply the server ID and UID from a verified registration and the remaining time from its durable operation deadline. Return the original binding for a matching owner, even when the pool is full. Otherwise acquire the lowest free slot with a conditional update and preserve unrelated ConfigMap data. After an update conflict or an uncertain reply, reread the inventory before attempting another write. Malformed or unavailable inventory never counts as exhausted capacity.
+
+Accept the shared [inventory v2 contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/playit-endpoint-v2.md) for reading. Validate unique public IPv4 and port pairs, listeners, origins, Playit tunnel IDs, and registration owners. Calculate the route revision for the inventory version using the shared fixture. Return a confirmed binding only for an existing matching server ID and UID. Return an unavailable reservation for a v2 read without a matching owner. Report an ownership conflict for a conflicting server ID or UID. Version 1 conditional writes and route revisions remain supported. Enable v2 allocation in a separate change after the approved cluster migration and router compatibility checks.
 
 The reconciliation worker calls the reservation component with its scoped ServiceAccount. It persists the confirmed endpoint and route revision in the registration before proceeding and resolves the template and existing resources from the same registration UID.
 

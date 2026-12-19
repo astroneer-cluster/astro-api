@@ -61,10 +61,7 @@ impl Reservations {
             if !requires_update {
                 return Ok(reservation);
             }
-            document["data"][INVENTORY_KEY] = Value::String(
-                serde_json::to_string(&inventory)
-                    .map_err(|_| ReservationError::InvalidInventory)?,
-            );
+            document["data"][INVENTORY_KEY] = Value::String(inventory.encode_update()?);
             self.update(&document).await?;
             tokio::time::sleep(retry_delay).await;
             retry_delay = (retry_delay * 2).min(Duration::from_secs(1));

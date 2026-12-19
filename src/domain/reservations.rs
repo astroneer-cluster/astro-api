@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 
 use super::valid_server_id;
 
+mod v2;
+
+use v2::V2Inventory;
+
 const PUBLIC_GAME_PORT: u16 = 8777;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,9 +35,14 @@ pub struct Reservation {
     pub route_revision: String,
 }
 
+pub(crate) enum Inventory {
+    V1(V1Inventory),
+    V2(V2Inventory),
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Inventory {
+pub(crate) struct V1Inventory {
     version: u16,
     #[serde(deserialize_with = "read_slots")]
     slots: Vec<Slot>,
@@ -91,8 +100,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
-fn read_slots<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Slot>, D::Error> {
-    Vec::<Object<Slot>>::deserialize(deserializer)
+fn read_slots<'de, D: Deserializer<'de>, S: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Vec<S>, D::Error> {
+    Vec::<Object<S>>::deserialize(deserializer)
         .map(|slots| slots.into_iter().map(|Object(slot)| slot).collect())
 }
 
@@ -110,14 +121,92 @@ fn valid_uid(uid: &str) -> bool {
 
 impl Inventory {
     pub(crate) fn parse(contents: &str) -> Result<Self, ReservationError> {
-        let Object(inventory): Object<Self> =
-            serde_json::from_str(contents).map_err(|_| ReservationError::InvalidInventory)?;
-        if inventory.version != 1 || !inventory.valid_slots() {
-            return Err(ReservationError::InvalidInventory);
+        #[derive(Deserialize)]
+        struct Version {
+            version: u16,
         }
-        Ok(inventory)
+
+        let Object(Version { version }) =
+            serde_json::from_str(contents).map_err(|_| ReservationError::InvalidInventory)?;
+        match version {
+            1 => {
+                let Object(inventory): Object<V1Inventory> = serde_json::from_str(contents)
+                    .map_err(|_| ReservationError::InvalidInventory)?;
+                if !inventory.valid_slots() {
+                    return Err(ReservationError::InvalidInventory);
+                }
+                Ok(Self::V1(inventory))
+            }
+            2 => V2Inventory::parse(contents).map(Self::V2),
+            _ => Err(ReservationError::InvalidInventory),
+        }
     }
 
+    pub(crate) fn claim(
+        &mut self,
+        server_id: &str,
+        uid: &str,
+    ) -> Result<(Reservation, bool), ReservationError> {
+        match self {
+            Self::V1(inventory) => inventory.claim(server_id, uid),
+            Self::V2(inventory) => inventory
+                .existing_reservation(server_id, uid)
+                .map(|reservation| (reservation, false)),
+        }
+    }
+
+    pub(crate) fn encode_update(&self) -> Result<String, ReservationError> {
+        match self {
+            Self::V1(inventory) => {
+                serde_json::to_string(inventory).map_err(|_| ReservationError::InvalidInventory)
+            }
+            Self::V2(_) => Err(ReservationError::Unavailable),
+        }
+    }
+}
+
+impl Owner {
+    fn valid_unique<'a>(
+        &'a self,
+        game_service_port: u16,
+        ids: &mut HashSet<&'a str>,
+        uids: &mut HashSet<&'a str>,
+    ) -> bool {
+        match self {
+            Self::Legacy { server_id } => {
+                game_service_port == PUBLIC_GAME_PORT
+                    && valid_server_id(server_id)
+                    && ids.insert(server_id)
+            }
+            Self::Registration { server_id, uid } => {
+                valid_registration_owner(server_id, uid)
+                    && ids.insert(server_id)
+                    && uids.insert(uid)
+            }
+        }
+    }
+
+    fn matches_request(&self, server_id: &str, uid: &str) -> Result<bool, ReservationError> {
+        match self {
+            Self::Legacy { server_id: id } if id == server_id => {
+                Err(ReservationError::ResourceConflict)
+            }
+            Self::Registration {
+                server_id: id,
+                uid: owner_uid,
+            } if id == server_id || owner_uid == uid => {
+                if id == server_id && owner_uid == uid {
+                    Ok(true)
+                } else {
+                    Err(ReservationError::ResourceConflict)
+                }
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
+impl V1Inventory {
     fn valid_slots(&self) -> bool {
         let mut ids = HashSet::new();
         let mut addresses = HashSet::new();
@@ -133,44 +222,22 @@ impl Inventory {
                 && listeners.insert(slot.listener_port)
                 && slot.game_service_port != 0
                 && slot.advertised_ipv4 == slot.ipv4
-                && match &slot.owner {
-                    Some(Owner::Legacy { server_id }) => {
-                        slot.game_service_port == PUBLIC_GAME_PORT
-                            && valid_server_id(server_id)
-                            && owner_ids.insert(server_id)
-                    }
-                    Some(Owner::Registration { server_id, uid }) => {
-                        valid_registration_owner(server_id, uid)
-                            && owner_ids.insert(server_id)
-                            && owner_uids.insert(uid)
-                    }
-                    None => true,
-                }
+                && slot.owner.as_ref().is_none_or(|owner| {
+                    owner.valid_unique(slot.game_service_port, &mut owner_ids, &mut owner_uids)
+                })
         })
     }
 
-    pub(crate) fn claim(
+    fn claim(
         &mut self,
         server_id: &str,
         uid: &str,
     ) -> Result<(Reservation, bool), ReservationError> {
         for slot in &self.slots {
-            match &slot.owner {
-                Some(Owner::Legacy {
-                    server_id: owner_id,
-                }) if owner_id == server_id => {
-                    return Err(ReservationError::ResourceConflict);
-                }
-                Some(Owner::Registration {
-                    server_id: owner_id,
-                    uid: owner_uid,
-                }) if owner_id == server_id || owner_uid == uid => {
-                    if owner_id != server_id || owner_uid != uid {
-                        return Err(ReservationError::ResourceConflict);
-                    }
-                    return Ok((slot.reservation(server_id, uid), false));
-                }
-                _ => {}
+            if let Some(owner) = &slot.owner
+                && owner.matches_request(server_id, uid)?
+            {
+                return Ok((slot.reservation(server_id, uid), false));
             }
         }
         let slot = self
@@ -189,7 +256,7 @@ impl Inventory {
 
 impl Slot {
     fn reservation(&self, server_id: &str, uid: &str) -> Reservation {
-        let revision_input = [
+        let route_revision = route_revision(&[
             "v1",
             uid,
             server_id,
@@ -199,8 +266,7 @@ impl Slot {
             &self.listener_port.to_string(),
             &self.game_service_port.to_string(),
             &self.advertised_ipv4.to_string(),
-        ]
-        .join("\n");
+        ]);
         Reservation {
             slot_id: self.id.clone(),
             ipv4: self.ipv4,
@@ -208,9 +274,13 @@ impl Slot {
             listener_port: self.listener_port,
             game_service_port: self.game_service_port,
             advertised_ipv4: self.advertised_ipv4,
-            route_revision: format!("sha256:{:x}", Sha256::digest(revision_input.as_bytes())),
+            route_revision,
         }
     }
+}
+
+fn route_revision(fields: &[&str]) -> String {
+    format!("sha256:{:x}", Sha256::digest(fields.join("\n").as_bytes()))
 }
 
 #[cfg(test)]
@@ -218,6 +288,137 @@ mod tests {
     use super::*;
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/reservations.json");
+
+    const V2_FIXTURE: &str = include_str!("../../tests/fixtures/reservations-v2.json");
+
+    #[test]
+    fn reads_an_existing_v2_owner_and_the_shared_route_revision() {
+        let mut inventory = Inventory::parse(V2_FIXTURE).unwrap();
+        let (reservation, changed) = inventory
+            .claim("contract-test", "84c0d959-a65d-40cd-bbc1-947991ebc532")
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(reservation.slot_id, "slot-03");
+        assert_eq!(reservation.port, 35769);
+        assert_eq!(reservation.game_service_port, 8778);
+        assert_eq!(
+            reservation.route_revision,
+            "sha256:fab33c749ce1cb8ec352164d3ff82f4eb21d4685c6a0cbf3a931b608f66f2c2e"
+        );
+        assert_eq!(
+            inventory.claim("contract-test", "other-uid").unwrap_err(),
+            ReservationError::ResourceConflict
+        );
+        assert_eq!(
+            inventory.claim("new-server", "new-uid").unwrap_err(),
+            ReservationError::Unavailable
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_v2_port_mappings_and_duplicate_endpoints() {
+        let valid: serde_json::Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        let invalid_values = [
+            ("/slots/3/port", serde_json::json!(35769)),
+            ("/slots/3/listenerPort", serde_json::json!(18779)),
+            ("/slots/3/originService", serde_json::json!("slot-03-relay")),
+            (
+                "/slots/3/originService",
+                serde_json::json!("test.astro-router.svc"),
+            ),
+            ("/slots/3/originServicePort", serde_json::json!(0)),
+            ("/slots/3/gameServicePort", serde_json::json!(0)),
+            ("/slots/3/gamePodPort", serde_json::json!(8777)),
+            (
+                "/slots/3/tunnelId",
+                serde_json::json!("3b297abd-cf0a-4321-8123-000000000003"),
+            ),
+            (
+                "/slots/3/tunnelId",
+                serde_json::json!("00000000-0000-0000-0000-000000000000"),
+            ),
+            (
+                "/slots/3/tunnelId",
+                serde_json::json!("3B297ABD-CF0A-4321-8123-000000000004"),
+            ),
+            ("/slots/3/tunnelId", serde_json::Value::Null),
+            ("/slots/3/advertisedPort", serde_json::json!(35769)),
+            ("/slots/3/advertisedIpv4", serde_json::json!("192.0.2.4")),
+            ("/slots/3/owner", serde_json::Value::Null),
+        ];
+        for (pointer, invalid) in invalid_values {
+            let mut broken = valid.clone();
+            let (pointer, field) = pointer.rsplit_once('/').unwrap();
+            broken.pointer_mut(pointer).unwrap()[field] = invalid;
+            assert!(
+                matches!(
+                    Inventory::parse(&broken.to_string()),
+                    Err(ReservationError::InvalidInventory)
+                ),
+                "{pointer}/{field}"
+            );
+        }
+
+        let mut duplicate = valid;
+        for field in ["port", "gamePodPort", "advertisedPort"] {
+            duplicate["slots"][3][field] = serde_json::json!(35769);
+        }
+        assert!(matches!(
+            Inventory::parse(&duplicate.to_string()),
+            Err(ReservationError::InvalidInventory)
+        ));
+    }
+
+    #[test]
+    fn rejects_v2_tunnel_and_ownership_contract_violations() {
+        let valid: serde_json::Value = serde_json::from_str(V2_FIXTURE).unwrap();
+        let shared_owner = valid["slots"][2]["owner"].clone();
+        let wrong_direct = serde_json::json!({
+            "id":"slot-04","ipv4":"192.0.2.3","port":35770,"listenerPort":18780,
+            "gameServicePort":8777,"advertisedIpv4":"192.0.2.3","ingress":"direct",
+            "originService":"slot-04-relay","originServicePort":8777,"gamePodPort":35770,
+            "advertisedPort":35770
+        });
+        let mut malformed = [
+            valid.clone(),
+            valid.clone(),
+            valid.clone(),
+            valid.clone(),
+            valid.clone(),
+        ];
+        malformed[0]["slots"][0]["tunnelId"] =
+            serde_json::json!("3b297abd-cf0a-4321-8123-000000000001");
+        malformed[1]["slots"][3]
+            .as_object_mut()
+            .unwrap()
+            .remove("tunnelId");
+        malformed[2]["slots"][3] = wrong_direct;
+        malformed[3]["slots"][3]["owner"] = shared_owner.clone();
+        malformed[3]["slots"][3]["owner"]["serverId"] = serde_json::json!("unique-server");
+        malformed[4]["slots"][3]["owner"] = shared_owner;
+        malformed[4]["slots"][3]["owner"]["uid"] = serde_json::json!("unique-uid");
+
+        for invalid in malformed
+            .map(|inventory| inventory.to_string())
+            .into_iter()
+            .chain([
+                V2_FIXTURE.replacen(
+                    "\"ingress\": \"playit\",",
+                    "\"ingress\": \"playit\", \"ingress\": \"playit\",",
+                    1,
+                ),
+                V2_FIXTURE.replacen("\"tunnelId\":", "\"unknownField\":", 1),
+            ])
+        {
+            assert!(
+                matches!(
+                    Inventory::parse(&invalid),
+                    Err(ReservationError::InvalidInventory)
+                ),
+                "accepted invalid v2 inventory {invalid}"
+            );
+        }
+    }
 
     #[test]
     fn recognizes_the_shared_route_revision_without_changing_ownership() {
