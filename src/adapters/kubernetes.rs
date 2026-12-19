@@ -38,6 +38,15 @@ impl KubernetesClient {
     }
 
     pub(super) async fn request(&self, method: Method, path: &str) -> Result<RequestBuilder, ()> {
+        self.request_with_query(method, path, &[]).await
+    }
+
+    pub(super) async fn request_with_query(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<RequestBuilder, ()> {
         let token = tokio::fs::read_to_string(&self.token_file)
             .await
             .map_err(|_| ())?;
@@ -47,6 +56,9 @@ impl KubernetesClient {
         }
         let mut url = self.origin.clone();
         url.set_path(path);
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
         Ok(self
             .client
             .request(method, url)
