@@ -82,10 +82,19 @@ enum ClusterPermission {
 #[serde(deny_unknown_fields)]
 pub(super) struct ProvisioningConfig {
     pub template_revision: String,
+    #[serde(default = "accept_registrations")]
+    pub allow_new_registrations: bool,
     #[serde(default)]
     pub reserve_endpoints: bool,
     #[serde(default)]
     pub playit_slots: Vec<String>,
+    pub template_file: Option<PathBuf>,
+    #[serde(default)]
+    pub reconcile_servers: bool,
+}
+
+fn accept_registrations() -> bool {
+    true
 }
 
 pub(super) struct Settings {
@@ -119,6 +128,19 @@ impl Settings {
                         != config.playit_slots.len())
         }) {
             return Err("invalid Playit provisioning slots");
+        }
+        if provisioning.as_ref().is_some_and(|provision| {
+            provision
+                .template_file
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
+                || (provision.reconcile_servers
+                    && (!provision.reserve_endpoints
+                        || provision.playit_slots.is_empty()
+                        || provision.template_file.is_none()
+                        || config.router_control.is_none()))
+        }) {
+            return Err("invalid server reconciliation configuration");
         }
         if !config.checker_tls.absolute() {
             return Err("checker TLS paths must be absolute");

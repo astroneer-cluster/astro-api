@@ -11,6 +11,7 @@ pub enum CreateError {
     Conflict,
     Unconfirmed,
     Unavailable,
+    Paused,
 }
 
 #[derive(Debug)]
@@ -63,7 +64,7 @@ pub async fn submit(
     let persisted = match registry.create(requested).await {
         Ok(registration) if registration.spec == spec => registration,
         Ok(_) | Err(CreateError::Unavailable) => return Err(IntakeError::Unavailable),
-        Err(CreateError::Conflict | CreateError::Unconfirmed) => {
+        Err(CreateError::Conflict | CreateError::Unconfirmed | CreateError::Paused) => {
             let registered = read(registry, server)
                 .await?
                 .ok_or(IntakeError::Unavailable)?;
@@ -117,4 +118,5 @@ pub async fn read(
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod reconcile;
 pub(crate) mod reservation;

@@ -59,7 +59,7 @@ pub struct Specification {
 pub(crate) struct Status {
     state: State,
     stage: Stage,
-    deadline: DateTime<Utc>,
+    pub(crate) deadline: DateTime<Utc>,
     endpoint: Option<Endpoint>,
     route_revision: Option<String>,
     #[serde(default)]
@@ -187,17 +187,7 @@ impl Registration {
     }
 
     pub(crate) fn reservation_work(&self) -> Option<ReservationWork<'_>> {
-        let id = &self.metadata.name;
-        let uid = self.metadata.uid.as_deref()?;
-        let resource_version = self.metadata.resource_version.as_deref()?;
-        if resource_version.trim().is_empty()
-            || self.metadata.deletion_timestamp.is_some()
-            || !self.valid_for(id)
-            || !valid_registration_owner(id, uid)
-        {
-            return None;
-        }
-
+        let identity = self.worker_identity()?;
         let phase = match &self.status {
             None => ReservationPhase::Initialize,
             Some(status)
@@ -219,12 +209,32 @@ impl Registration {
             }
             Some(_) => return None,
         };
-        Some(ReservationWork {
+        Some(ReservationWork { identity, phase })
+    }
+
+    pub(crate) fn worker_identity(&self) -> Option<RegistrationIdentity<'_>> {
+        let id = &self.metadata.name;
+        let uid = self.metadata.uid.as_deref()?;
+        let resource_version = self.metadata.resource_version.as_deref()?;
+        if resource_version.trim().is_empty()
+            || self.metadata.deletion_timestamp.is_some()
+            || !self.valid_for(id)
+            || !valid_registration_owner(id, uid)
+        {
+            return None;
+        }
+
+        Some(RegistrationIdentity {
             id,
             uid,
             resource_version,
-            phase,
         })
+    }
+
+    pub(crate) fn at_stage(&self, stage: Stage) -> Option<&Status> {
+        self.status
+            .as_ref()
+            .filter(|status| status.state == State::Running && status.stage == stage)
     }
 
     pub fn succeeded(&self) -> bool {
@@ -252,10 +262,14 @@ impl Registration {
     }
 }
 
-pub(crate) struct ReservationWork<'a> {
+pub(crate) struct RegistrationIdentity<'a> {
     pub id: &'a str,
     pub uid: &'a str,
     pub resource_version: &'a str,
+}
+
+pub(crate) struct ReservationWork<'a> {
+    pub identity: RegistrationIdentity<'a>,
     pub phase: ReservationPhase,
 }
 
@@ -267,6 +281,30 @@ pub(crate) enum ReservationPhase {
 }
 
 impl Status {
+    pub(crate) fn matches_playit(&self, assignment: &Reservation) -> bool {
+        assignment.playit
+            && self.endpoint.is_some_and(|endpoint| {
+                endpoint.ipv4 == assignment.ipv4 && endpoint.port == assignment.port
+            })
+            && self.route_revision.as_deref() == Some(assignment.route_revision.as_str())
+    }
+
+    pub(crate) fn prepared(&self) -> Self {
+        Self {
+            stage: Stage::InstallRoute,
+            resources_prepared: true,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn failed(&self, code: ErrorCode) -> Self {
+        Self {
+            state: State::Failed,
+            error_code: Some(code),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn reserving(deadline: DateTime<Utc>) -> Self {
         Self {
             state: State::Running,

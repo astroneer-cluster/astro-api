@@ -201,6 +201,7 @@ impl Slot {
             game_service_port: self.game_service_port,
             advertised_ipv4: self.advertised_ipv4,
             route_revision,
+            playit: matches!(self.ingress, Ingress::Playit),
         }
     }
 }
