@@ -8,7 +8,9 @@ use std::{
 use reqwest::Url;
 use serde::Deserialize;
 
-use crate::domain::{Caller, Permission, valid_caller_id, valid_server_id};
+use crate::domain::{
+    Caller, Permission, provisioning::PROVISIONER_ACTOR, valid_caller_id, valid_server_id,
+};
 
 use super::auth::Credentials;
 
@@ -118,14 +120,12 @@ impl Settings {
             return Err("invalid provisioning template revision");
         }
         if provisioning.as_ref().is_some_and(|config| {
-            !config.playit_slots.is_empty()
-                && (!config.reserve_endpoints
-                    || config
-                        .playit_slots
-                        .iter()
-                        .any(|slot| !valid_server_id(slot))
-                    || config.playit_slots.iter().collect::<BTreeSet<_>>().len()
-                        != config.playit_slots.len())
+            config
+                .playit_slots
+                .iter()
+                .any(|slot| !valid_server_id(slot))
+                || config.playit_slots.iter().collect::<BTreeSet<_>>().len()
+                    != config.playit_slots.len()
         }) {
             return Err("invalid Playit provisioning slots");
         }
@@ -173,7 +173,7 @@ impl Settings {
             cluster_permissions,
         } in config.callers
         {
-            if !valid_caller_id(&id) || !caller_ids.insert(id.clone()) {
+            if !valid_caller_id(&id) || id == PROVISIONER_ACTOR || !caller_ids.insert(id.clone()) {
                 return Err("invalid or duplicate caller ID");
             }
             if !token_file.is_absolute() {
@@ -234,9 +234,32 @@ mod tests {
         let compatible: ProvisioningConfig =
             serde_json::from_str(r#"{"template_revision":"approved-v1"}"#).unwrap();
         assert!(!compatible.reserve_endpoints);
+        assert!(!compatible.reconcile_servers);
+        assert!(compatible.playit_slots.is_empty());
+        assert!(compatible.allow_new_registrations);
         let enabled: ProvisioningConfig =
             serde_json::from_str(r#"{"template_revision":"approved-v1","reserve_endpoints":true}"#)
                 .unwrap();
         assert!(enabled.reserve_endpoints);
+    }
+
+    #[test]
+    fn rejects_a_public_credential_for_the_internal_provisioner() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.json");
+        fs::write(
+            &config,
+            r#"{
+            "listen":"127.0.0.1:8080",
+            "checker_tls":{"ca_file":"/ca","cert_file":"/cert","key_file":"/key"},
+            "servers":[],
+            "callers":[{"id":"astro-provisioner","token_file":"/token","permissions":{}}]
+        }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Settings::load(&config),
+            Err("invalid or duplicate caller ID")
+        ));
     }
 }

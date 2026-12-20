@@ -48,7 +48,7 @@ impl Template {
         assignment: &Reservation,
     ) -> Result<(), PrepareError> {
         if self.revision != revision {
-            return Err(PrepareError::ResourceConflict);
+            return Err(PrepareError::Unavailable);
         }
         let resources = self.render(identity, assignment)?;
         let claim = resources[4].expected["spec"]["volumeClaimTemplates"]
@@ -179,11 +179,32 @@ impl Resource {
             || !matches_template(found, expected)
             || found["spec"]["selector"] != expected["spec"]["selector"]
             || (expected["kind"] == "ConfigMap" && found["data"] != expected["data"])
+            || (expected["kind"] == "Service" && has_external_service_fields(&found["spec"]))
         {
             return Err(PrepareError::ResourceConflict);
         }
         Ok(())
     }
+}
+
+fn has_external_service_fields(spec: &Value) -> bool {
+    spec["externalIPs"]
+        .as_array()
+        .is_some_and(|addresses| !addresses.is_empty())
+        || spec["externalName"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+        || spec["loadBalancerIP"]
+            .as_str()
+            .is_some_and(|ip| !ip.is_empty())
+        || spec["healthCheckNodePort"]
+            .as_u64()
+            .is_some_and(|port| port != 0)
+        || spec["ports"].as_array().is_some_and(|ports| {
+            ports
+                .iter()
+                .any(|port| port["nodePort"].as_u64().is_some_and(|number| number != 0))
+        })
 }
 
 // Kubernetes defaults fields on create. Provided fields and ordered lists must match exactly.
@@ -269,10 +290,10 @@ pub(super) async fn verify_ready_credential(
     {
         return Err(PrepareError::ResourceConflict);
     }
-    if !ready["data"]["notAfter"]
+    if ready["data"]["notAfter"]
         .as_str()
         .and_then(|text| text.parse::<DateTime<Utc>>().ok())
-        .is_some_and(|expires| expires > DateTime::<Utc>::from(SystemTime::now()))
+        .is_none_or(|expires| expires <= DateTime::<Utc>::from(SystemTime::now()))
     {
         return Err(PrepareError::Unavailable);
     }

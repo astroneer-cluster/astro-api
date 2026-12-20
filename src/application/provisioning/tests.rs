@@ -15,10 +15,14 @@ use crate::domain::{
 struct DurableRegistry {
     stored: Mutex<Option<Registration>>,
     lose_response: AtomicBool,
+    paused: AtomicBool,
 }
 
 impl Registry for DurableRegistry {
     async fn create(&self, mut requested: Registration) -> Result<Registration, CreateError> {
+        if self.paused.load(Ordering::Relaxed) {
+            return Err(CreateError::Paused);
+        }
         tokio::task::yield_now().await;
         let mut stored = self.stored.lock().unwrap();
         if stored.is_some() {
@@ -42,6 +46,29 @@ impl Registry for DurableRegistry {
             .filter(|r| r.metadata.name == id)
             .cloned())
     }
+}
+
+#[tokio::test]
+async fn paused_intake_replays_and_polls_without_creating_another_registration() {
+    let registry = DurableRegistry::default();
+    let owner = caller("owner", true, false);
+    let original = submit(&registry, &owner, "factory", "key", "approved-v1")
+        .await
+        .unwrap();
+    registry.paused.store(true, Ordering::Relaxed);
+    let replay = submit(&registry, &owner, "factory", "key", "approved-v1")
+        .await
+        .unwrap();
+    assert_eq!(replay.operation_id, original.operation_id);
+    assert!(
+        lookup(&registry, &owner, "factory", &original.operation_id)
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        submit(&registry, &owner, "other-server", "new-key", "approved-v1").await,
+        Err(IntakeError::Unavailable)
+    ));
 }
 
 fn caller(id: &str, can_create: bool, can_view: bool) -> Caller {

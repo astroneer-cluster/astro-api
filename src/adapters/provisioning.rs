@@ -25,7 +25,7 @@ use workloads::{PrepareError, Template};
 
 use super::{
     config::ProvisioningConfig, internal::read_json, kubernetes::KubernetesClient,
-    reservations::Reservations,
+    reservations::Reservations, router::RouterClient,
 };
 
 const MAX_REGISTRATION_BYTES: usize = 256 * 1024;
@@ -196,17 +196,27 @@ impl Registry for KubernetesRegistry {
     }
 }
 
-pub(super) struct ReservationWorker<'a> {
+pub(super) struct ProvisioningWorker<'a> {
     registry: &'a KubernetesRegistry,
     reservations: &'a Reservations,
+    router: Option<&'a RouterClient>,
 }
 
-impl<'a> ReservationWorker<'a> {
-    pub(super) fn new(registry: &'a KubernetesRegistry, reservations: &'a Reservations) -> Self {
+impl<'a> ProvisioningWorker<'a> {
+    pub(super) fn new(
+        registry: &'a KubernetesRegistry,
+        reservations: &'a Reservations,
+        router: Option<&'a RouterClient>,
+    ) -> Self {
         Self {
             registry,
             reservations,
+            router,
         }
+    }
+
+    fn router(&self) -> Result<&RouterClient, reconcile::StageError> {
+        self.router.ok_or(reconcile::StageError::Retry)
     }
 
     pub(super) async fn run(self) {
@@ -243,7 +253,7 @@ impl<'a> ReservationWorker<'a> {
     }
 }
 
-impl reconcile::Backend for ReservationWorker<'_> {
+impl reconcile::Backend for ProvisioningWorker<'_> {
     async fn assigned(
         &self,
         identity: &RegistrationIdentity<'_>,
@@ -259,24 +269,49 @@ impl reconcile::Backend for ReservationWorker<'_> {
         identity: &RegistrationIdentity<'_>,
         revision: &str,
         assignment: &Reservation,
-    ) -> Result<(), reconcile::ErrorCodeOrRetry> {
+    ) -> Result<(), reconcile::StageError> {
         let template = self
             .registry
             .template
             .as_ref()
-            .ok_or(reconcile::ErrorCodeOrRetry::Retry)?;
+            .ok_or(reconcile::StageError::Retry)?;
         template
             .prepare(&self.registry.client, identity, revision, assignment)
             .await
-            .map_err(|error| match error {
-                PrepareError::Unavailable => reconcile::ErrorCodeOrRetry::Retry,
-                PrepareError::ResourceConflict => {
-                    reconcile::ErrorCodeOrRetry::Failed(ErrorCode::ResourceConflict)
-                }
-                PrepareError::AdmissionDenied => {
-                    reconcile::ErrorCodeOrRetry::Failed(ErrorCode::AdmissionDenied)
-                }
-            })
+            .map_err(stage_error)
+    }
+
+    async fn route(
+        &self,
+        identity: &RegistrationIdentity<'_>,
+        revision: &str,
+    ) -> Result<reconcile::RouteProgress, reconcile::StageError> {
+        self.router()?.route_progress(identity, revision).await
+    }
+
+    async fn start(
+        &self,
+        identity: &RegistrationIdentity<'_>,
+        revision: &str,
+        key: &str,
+    ) -> Result<reconcile::InitialStart, reconcile::StageError> {
+        workloads::verify_ready_credential(&self.registry.client, identity)
+            .await
+            .map_err(stage_error)?;
+        self.router()?
+            .submit_provisioning_start(identity, revision, key)
+            .await
+    }
+
+    async fn operation(
+        &self,
+        identity: &RegistrationIdentity<'_>,
+        revision: &str,
+        operation_id: &str,
+    ) -> Result<reconcile::InitialStart, reconcile::StageError> {
+        self.router()?
+            .provisioning_operation(identity, revision, operation_id)
+            .await
     }
 
     async fn persist(
@@ -288,7 +323,17 @@ impl reconcile::Backend for ReservationWorker<'_> {
     }
 }
 
-impl reservation::Backend for ReservationWorker<'_> {
+fn stage_error(error: PrepareError) -> reconcile::StageError {
+    match error {
+        PrepareError::Unavailable => reconcile::StageError::Retry,
+        PrepareError::ResourceConflict => {
+            reconcile::StageError::Failed(ErrorCode::ResourceConflict)
+        }
+        PrepareError::AdmissionDenied => reconcile::StageError::Failed(ErrorCode::AdmissionDenied),
+    }
+}
+
+impl reservation::Backend for ProvisioningWorker<'_> {
     async fn reserve(
         &self,
         work: &ReservationWork<'_>,

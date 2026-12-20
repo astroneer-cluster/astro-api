@@ -12,6 +12,7 @@ use super::{
 
 pub const GROUP_VERSION: &str = "games.astroneer-cluster.github.io/v1alpha1";
 pub const NAMESPACE: &str = "astro-servers";
+pub(crate) const PROVISIONER_ACTOR: &str = "astro-provisioner";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +68,8 @@ pub(crate) struct Status {
     error_code: Option<ErrorCode>,
     #[serde(default)]
     external_join: ExternalJoin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) startup_operation_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -231,10 +234,13 @@ impl Registration {
         })
     }
 
-    pub(crate) fn at_stage(&self, stage: Stage) -> Option<&Status> {
+    pub(crate) fn active_reconciliation(&self) -> Option<(Stage, &Status)> {
         self.status
             .as_ref()
-            .filter(|status| status.state == State::Running && status.stage == stage)
+            .filter(|status| {
+                status.state == State::Running && status.stage != Stage::ReserveEndpoint
+            })
+            .map(|status| (status.stage, status))
     }
 
     pub fn succeeded(&self) -> bool {
@@ -297,6 +303,27 @@ impl Status {
         }
     }
 
+    pub(crate) fn installed(&self) -> Self {
+        Self {
+            stage: Stage::StartServer,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn starting(&self, operation_id: String) -> Self {
+        Self {
+            startup_operation_id: Some(operation_id),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn succeeded(&self) -> Self {
+        Self {
+            state: State::Succeeded,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn failed(&self, code: ErrorCode) -> Self {
         Self {
             state: State::Failed,
@@ -315,6 +342,7 @@ impl Status {
             resources_prepared: false,
             error_code: None,
             external_join: ExternalJoin::Unverified,
+            startup_operation_id: None,
         }
     }
 
@@ -359,5 +387,9 @@ impl Status {
                 || self.resources_prepared)
             && (self.state != State::Succeeded || self.stage == Stage::StartServer)
             && (self.state == State::Failed) == self.error_code.is_some()
+            && self.startup_operation_id.as_deref().is_none_or(|id| {
+                self.stage == Stage::StartServer
+                    && id.strip_prefix("router-").is_some_and(canonical_uuid)
+            })
     }
 }
