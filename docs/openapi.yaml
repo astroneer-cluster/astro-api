@@ -418,7 +418,7 @@ components:
         reason:
           oneOf:
             - type: string
-              enum: [maintenance, startup_timeout, stop_timeout, ready, stopped, retry_exhausted]
+              enum: [maintenance, startup_timeout, stop_timeout, ready, stopped, retry_exhausted, resource_conflict]
             - type: 'null'
     OnlinePlayer:
       type: object

@@ -24,6 +24,8 @@ For `POST /api/{server}/start` and `POST /api/{server}/stop`, require an operate
 
 Verify that a successful router response has the expected server, action and canonical `router-<uuid>` operation ID. Return `202` for new or active work, `200` for a terminal replay, and a relative public `Location`. Send authorized router operation lookups with the full owner-prefixed ID to the control API. On lookup, verify both the returned server and operation ID. Apply current view permission and preserve the router's original-actor or joined-actor rule. Return `404` for an invalid, absent, unauthorized or foreign reference, `409` when the lifecycle transition conflicts with current work or maintenance, and `503` for an unavailable backend or malformed response. Expose only the documented fields and stable reason codes.
 
+A dynamic lifecycle operation that fails because a bound claim no longer matches its recorded ownership has the stable reason `resource_conflict`. Operation lookup returns the recorded failed operation with `200`.
+
 ### Initial status service
 
 Start `astro-api serve --config /etc/astro-api/config.json` on the private listener behind the HTTPS ingress. The initial public route is `GET /api/{server}/status`. Use the lowercase DNS-label server ID rules below, including the reserved name `servers`.

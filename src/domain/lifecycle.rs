@@ -51,4 +51,5 @@ pub enum Reason {
     Ready,
     Stopped,
     RetryExhausted,
+    ResourceConflict,
 }
