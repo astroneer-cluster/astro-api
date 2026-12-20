@@ -31,7 +31,7 @@ pub fn lifecycle_access(
     required: Permission,
     registration: &Registration,
 ) -> Result<(), LifecycleError> {
-    if matches!((grant, required), (Permission::View, Permission::Operate)) {
+    if !grant.allows(required) {
         return Err(LifecycleError::Forbidden);
     }
     if !registration.succeeded() {

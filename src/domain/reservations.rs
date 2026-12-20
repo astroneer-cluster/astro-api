@@ -46,6 +46,14 @@ pub(crate) enum Inventory {
     V2(V2Inventory),
 }
 
+#[derive(Default)]
+pub(crate) enum SlotPool {
+    #[default]
+    Legacy,
+    DirectV1(BTreeSet<String>),
+    PlayitV2(BTreeSet<String>),
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct V1Inventory {
@@ -152,12 +160,21 @@ impl Inventory {
         &mut self,
         server_id: &str,
         uid: &str,
-        playit_slots: &BTreeSet<String>,
+        pool: &SlotPool,
     ) -> Result<(Reservation, bool), ReservationError> {
-        match self {
-            Self::V1(inventory) if playit_slots.is_empty() => inventory.claim(server_id, uid),
-            Self::V1(_) => Err(ReservationError::InvalidInventory),
-            Self::V2(inventory) => inventory.claim(server_id, uid, playit_slots),
+        if let Some(assignment) = self.confirmed(server_id, uid, pool)? {
+            return Ok((assignment, false));
+        }
+        match (self, pool) {
+            (Self::V1(inventory), SlotPool::Legacy) => inventory.claim(server_id, uid, None),
+            (Self::V1(inventory), SlotPool::DirectV1(slots)) => {
+                inventory.claim(server_id, uid, Some(slots))
+            }
+            (Self::V2(inventory), SlotPool::PlayitV2(slots)) => {
+                inventory.claim(server_id, uid, slots)
+            }
+            (Self::V2(_), SlotPool::Legacy) => Err(ReservationError::Unavailable),
+            _ => Err(ReservationError::InvalidInventory),
         }
     }
 
@@ -165,10 +182,21 @@ impl Inventory {
         &self,
         server_id: &str,
         uid: &str,
+        pool: &SlotPool,
     ) -> Result<Option<Reservation>, ReservationError> {
-        match self {
-            Self::V1(inventory) => inventory.confirmed(server_id, uid),
-            Self::V2(inventory) => inventory.confirmed(server_id, uid),
+        match (self, pool) {
+            (Self::V1(inventory), SlotPool::Legacy | SlotPool::DirectV1(_)) => {
+                inventory.confirmed(server_id, uid)
+            }
+            (Self::V2(inventory), SlotPool::Legacy) => inventory.confirmed(server_id, uid),
+            (Self::V2(inventory), SlotPool::PlayitV2(_)) => {
+                let assignment = inventory.confirmed(server_id, uid)?;
+                if assignment.as_ref().is_some_and(|assigned| !assigned.playit) {
+                    return Err(ReservationError::ResourceConflict);
+                }
+                Ok(assignment)
+            }
+            _ => Err(ReservationError::InvalidInventory),
         }
     }
 
@@ -268,14 +296,30 @@ impl V1Inventory {
         &mut self,
         server_id: &str,
         uid: &str,
+        approved: Option<&BTreeSet<String>>,
     ) -> Result<(Reservation, bool), ReservationError> {
-        if let Some(reservation) = self.confirmed(server_id, uid)? {
-            return Ok((reservation, false));
+        if approved.is_some_and(|ids| {
+            self.slots
+                .iter()
+                .filter(|slot| {
+                    let ip = slot.ipv4;
+                    ids.contains(&slot.id)
+                        && !ip.is_unspecified()
+                        && !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && !ip.is_broadcast()
+                })
+                .count()
+                != ids.len()
+        }) {
+            return Err(ReservationError::InvalidInventory);
         }
         let slot = self
             .slots
             .iter_mut()
-            .filter(|slot| slot.owner.is_none())
+            .filter(|slot| {
+                slot.owner.is_none() && approved.is_none_or(|ids| ids.contains(&slot.id))
+            })
             .min_by(|left, right| left.id.cmp(&right.id))
             .ok_or(ReservationError::NoIngressSlot)?;
         slot.owner = Some(Owner::Registration {
@@ -331,7 +375,7 @@ mod tests {
             .claim(
                 "contract-test",
                 "84c0d959-a65d-40cd-bbc1-947991ebc532",
-                &BTreeSet::new(),
+                &SlotPool::Legacy,
             )
             .unwrap();
         assert!(!changed);
@@ -345,13 +389,13 @@ mod tests {
         );
         assert_eq!(
             inventory
-                .claim("contract-test", "other-uid", &BTreeSet::new())
+                .claim("contract-test", "other-uid", &SlotPool::Legacy)
                 .unwrap_err(),
             ReservationError::ResourceConflict
         );
         assert_eq!(
             inventory
-                .claim("new-server", "new-uid", &BTreeSet::new())
+                .claim("new-server", "new-uid", &SlotPool::Legacy)
                 .unwrap_err(),
             ReservationError::Unavailable
         );
@@ -390,7 +434,7 @@ mod tests {
         let mut inventory = Inventory::parse(&fixture.to_string()).unwrap();
         assert_eq!(
             inventory
-                .claim("legacy-playit", "new-uid", &BTreeSet::new())
+                .claim("legacy-playit", "new-uid", &SlotPool::Legacy)
                 .unwrap_err(),
             ReservationError::ResourceConflict
         );
@@ -511,7 +555,7 @@ mod tests {
         let claim = inventory.claim(
             "contract-test",
             "84c0d959-a65d-40cd-bbc1-947991ebc532",
-            &BTreeSet::new(),
+            &SlotPool::Legacy,
         );
         let (reservation, changed) = claim.unwrap();
         assert!(!changed);
@@ -524,6 +568,47 @@ mod tests {
     }
 
     #[test]
+    fn direct_pool_selects_only_approved_v1_slots_and_replays_existing_owners() {
+        let mut inventory = Inventory::parse(FIXTURE).unwrap();
+        let approved = SlotPool::DirectV1(BTreeSet::from(["slot-04".to_owned()]));
+        let excluded_free_slot = SlotPool::DirectV1(BTreeSet::from(["slot-03".to_owned()]));
+        assert_eq!(
+            inventory
+                .claim("new-server", "uid-new", &excluded_free_slot)
+                .unwrap_err(),
+            ReservationError::NoIngressSlot,
+        );
+        let (original, changed) = inventory
+            .claim(
+                "contract-test",
+                "84c0d959-a65d-40cd-bbc1-947991ebc532",
+                &approved,
+            )
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(original.game_service_port, 8778);
+        let (claimed, changed) = inventory.claim("new-server", "uid-new", &approved).unwrap();
+        assert!(changed);
+        assert_eq!(claimed.slot_id, "slot-04");
+        assert_eq!(
+            inventory.claim("new-server", "uid-new", &approved).unwrap(),
+            (claimed, false)
+        );
+        let unknown = SlotPool::DirectV1(BTreeSet::from(["slot-unknown".to_owned()]));
+        assert_eq!(
+            inventory
+                .claim("another", "another-uid", &unknown)
+                .unwrap_err(),
+            ReservationError::InvalidInventory
+        );
+        let mut v2 = Inventory::parse(V2_FIXTURE).unwrap();
+        assert_eq!(
+            v2.claim("new-server", "uid-new", &approved).unwrap_err(),
+            ReservationError::InvalidInventory
+        );
+    }
+
+    #[test]
     fn chooses_the_lowest_free_slot_and_does_not_take_legacy_ownership() {
         let mut fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
         let slots = fixture["slots"].as_array_mut().unwrap();
@@ -532,18 +617,18 @@ mod tests {
         let mut inventory = Inventory::parse(&fixture.to_string()).unwrap();
         assert_eq!(
             inventory
-                .claim("factory", "uid-for-factory", &BTreeSet::new())
+                .claim("factory", "uid-for-factory", &SlotPool::Legacy)
                 .unwrap_err(),
             ReservationError::ResourceConflict,
         );
         let (reservation, changed) = inventory
-            .claim("new-server", "uid-for-new", &BTreeSet::new())
+            .claim("new-server", "uid-for-new", &SlotPool::Legacy)
             .unwrap();
         assert!(changed);
         assert_eq!(reservation.slot_id, "slot-03");
         assert_eq!(
             inventory
-                .claim("other-server", "uid-for-new", &BTreeSet::new())
+                .claim("other-server", "uid-for-new", &SlotPool::Legacy)
                 .unwrap_err(),
             ReservationError::ResourceConflict,
         );

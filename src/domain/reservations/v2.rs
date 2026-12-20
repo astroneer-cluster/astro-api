@@ -116,12 +116,6 @@ impl V2Inventory {
         uid: &str,
         playit_slots: &BTreeSet<String>,
     ) -> Result<(Reservation, bool), ReservationError> {
-        if let Some(assignment) = self.confirmed(server_id, uid)? {
-            return Ok((assignment, false));
-        }
-        if playit_slots.is_empty() {
-            return Err(ReservationError::Unavailable);
-        }
         let eligible: Vec<_> = self
             .slots
             .iter_mut()

@@ -70,7 +70,7 @@ impl MockConfigMap {
         let task = tokio::spawn(async move { axum::serve(listener, app).await });
         let client = Reservations {
             kubernetes: KubernetesClient::mock_http(origin.parse().unwrap(), token_file),
-            playit_slots: BTreeSet::new(),
+            pool: SlotPool::Legacy,
         };
         (client, tmp, task)
     }
@@ -154,7 +154,7 @@ async fn v2_claim_has_one_winner_and_recovers_an_ambiguous_commit() {
         serde_json::from_str(include_str!("../../../tests/fixtures/reservations-v2.json")).unwrap();
     mock.document.lock().unwrap()["data"][INVENTORY_KEY] = json!(original.to_string());
     let (mut client, _tmp, task) = mock.clone().serve().await;
-    client.playit_slots.insert("slot-04".to_owned());
+    client.pool = SlotPool::PlayitV2(["slot-04".to_owned()].into());
     let deadline = Instant::now() + Duration::from_secs(3);
     let (first, second) = tokio::join!(
         client.reserve("new-first", "uid-first", deadline),
@@ -183,7 +183,7 @@ async fn v2_claim_has_one_winner_and_recovers_an_ambiguous_commit() {
 async fn playit_allowlist_fails_closed_on_wrong_inventory_or_slot() {
     let mock = Arc::new(MockConfigMap::new(false, false));
     let (mut client, _tmp, task) = mock.clone().serve().await;
-    client.playit_slots.insert("slot-01".to_owned());
+    client.pool = SlotPool::PlayitV2(["slot-01".to_owned()].into());
     let deadline = Instant::now() + Duration::from_secs(3);
     assert_eq!(
         client.reserve("new-server", "uid-new", deadline).await,
@@ -196,6 +196,27 @@ async fn playit_allowlist_fails_closed_on_wrong_inventory_or_slot() {
         Err(ReservationError::InvalidInventory)
     );
     assert_eq!(mock.writes.load(Relaxed), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn direct_allowlist_rejects_unusable_ipv4_before_updating_kubernetes() {
+    let mock = Arc::new(MockConfigMap::new(false, false));
+    let (mut client, _tmp, task) = mock.clone().serve().await;
+    client.pool = SlotPool::DirectV1(["slot-04".to_owned()].into());
+    for ip in ["0.0.0.0", "127.0.0.2", "224.0.0.1", "255.255.255.255"] {
+        let mut inventory: Value = serde_json::from_str(FIXTURE).unwrap();
+        inventory["slots"][3]["ipv4"] = json!(ip);
+        inventory["slots"][3]["advertisedIpv4"] = json!(ip);
+        mock.document.lock().unwrap()["data"][INVENTORY_KEY] = json!(inventory.to_string());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert_eq!(
+            client.reserve("new-server", "uid-new", deadline).await,
+            Err(ReservationError::InvalidInventory),
+            "{ip}"
+        );
+        assert_eq!(mock.writes.load(Relaxed), 0);
+    }
     task.abort();
 }
 

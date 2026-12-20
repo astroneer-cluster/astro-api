@@ -95,7 +95,9 @@ paths:
       tags: [Server reads]
       summary: Get server status
       operationId: getServerStatus
-      description: Requires per-server view permission. Reads status from the selected checker.
+      description: >-
+        Requires per-server view permission. Reads status from the selected checker
+        for a static server or a live dynamic registration with prepared resources.
       security:
         - OperatorBearer: []
       responses:
@@ -130,7 +132,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StatusError'
         '503':
-          description: The checker is unavailable or its response is invalid.
+          description: The registry or checker is unavailable, the response is invalid, or provisioning has yet to prepare the workload.
           content:
             application/json:
               schema:
@@ -254,6 +256,7 @@ paths:
       operationId: submitServerAction
       description: |
         Requires the server's operate grant. The body is limited to 4096 bytes.
+        A dynamic server must have completed provisioning successfully.
         An identical replay with the same actor, server, and key retrieves the
         existing operation. Use the returned Location to poll it. The
         shutdown_server action asks the game process to exit. The planned stop
@@ -293,7 +296,7 @@ paths:
         '404':
           $ref: '#/components/responses/ServerNotFound'
         '409':
-          description: The request key already identifies a different action.
+          description: The request key already identifies a different action or provisioning of the dynamic server is incomplete.
         '413':
           description: The action is larger than 4096 bytes.
         '503':
