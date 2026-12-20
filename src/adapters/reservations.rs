@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 use reqwest::{Method, StatusCode, header};
 use serde_json::Value;
@@ -15,13 +18,20 @@ const MAX_CONFIG_MAP_RESPONSE: usize = 2 * 1024 * 1024;
 /// Client for the precreated endpoint reservation inventory.
 pub struct Reservations {
     kubernetes: KubernetesClient,
+    playit_slots: BTreeSet<String>,
 }
 
 impl Reservations {
     pub fn in_cluster() -> Result<Self, &'static str> {
         Ok(Self {
             kubernetes: KubernetesClient::in_cluster()?,
+            playit_slots: BTreeSet::new(),
         })
+    }
+
+    pub(super) fn with_playit_slots(mut self, slots: impl IntoIterator<Item = String>) -> Self {
+        self.playit_slots = slots.into_iter().collect();
+        self
     }
 
     /// Confirm the slot for a verified registration before updating its status.
@@ -64,7 +74,8 @@ impl Reservations {
         loop {
             let mut document = self.read().await?;
             let mut inventory = parse_inventory(&document)?;
-            let (reservation, requires_update) = inventory.claim(server_id, uid)?;
+            let (reservation, requires_update) =
+                inventory.claim(server_id, uid, &self.playit_slots)?;
             if !requires_update {
                 return Ok(reservation);
             }
