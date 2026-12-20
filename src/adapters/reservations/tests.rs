@@ -200,6 +200,27 @@ async fn playit_allowlist_fails_closed_on_wrong_inventory_or_slot() {
 }
 
 #[tokio::test]
+async fn direct_allowlist_rejects_unusable_ipv4_before_updating_kubernetes() {
+    let mock = Arc::new(MockConfigMap::new(false, false));
+    let (mut client, _tmp, task) = mock.clone().serve().await;
+    client.pool = SlotPool::DirectV1(["slot-04".to_owned()].into());
+    for ip in ["0.0.0.0", "127.0.0.2", "224.0.0.1", "255.255.255.255"] {
+        let mut inventory: Value = serde_json::from_str(FIXTURE).unwrap();
+        inventory["slots"][3]["ipv4"] = json!(ip);
+        inventory["slots"][3]["advertisedIpv4"] = json!(ip);
+        mock.document.lock().unwrap()["data"][INVENTORY_KEY] = json!(inventory.to_string());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert_eq!(
+            client.reserve("new-server", "uid-new", deadline).await,
+            Err(ReservationError::InvalidInventory),
+            "{ip}"
+        );
+        assert_eq!(mock.writes.load(Relaxed), 0);
+    }
+    task.abort();
+}
+
+#[tokio::test]
 async fn two_reconcilers_cannot_win_the_last_slot() {
     let mock = Arc::new(MockConfigMap::new(true, false));
     let (client, _tmp, task) = mock.clone().serve().await;

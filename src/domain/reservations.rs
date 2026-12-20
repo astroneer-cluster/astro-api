@@ -301,7 +301,14 @@ impl V1Inventory {
         if approved.is_some_and(|ids| {
             self.slots
                 .iter()
-                .filter(|slot| ids.contains(&slot.id))
+                .filter(|slot| {
+                    let ip = slot.ipv4;
+                    ids.contains(&slot.id)
+                        && !ip.is_unspecified()
+                        && !ip.is_loopback()
+                        && !ip.is_multicast()
+                        && !ip.is_broadcast()
+                })
                 .count()
                 != ids.len()
         }) {
