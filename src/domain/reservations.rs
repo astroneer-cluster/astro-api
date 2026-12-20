@@ -1,4 +1,9 @@
-use std::{collections::HashSet, fmt, marker::PhantomData, net::Ipv4Addr};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fmt,
+    marker::PhantomData,
+    net::Ipv4Addr,
+};
 
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -146,14 +151,12 @@ impl Inventory {
         &mut self,
         server_id: &str,
         uid: &str,
+        playit_slots: &BTreeSet<String>,
     ) -> Result<(Reservation, bool), ReservationError> {
         match self {
-            Self::V1(inventory) => inventory.claim(server_id, uid),
-            Self::V2(inventory) => inventory
-                .confirmed(server_id, uid)?
-                .map(|reservation| (reservation, false))
-                // Keep allocation disabled until readers and the inventory migration are ready.
-                .ok_or(ReservationError::Unavailable),
+            Self::V1(inventory) if playit_slots.is_empty() => inventory.claim(server_id, uid),
+            Self::V1(_) => Err(ReservationError::InvalidInventory),
+            Self::V2(inventory) => inventory.claim(server_id, uid, playit_slots),
         }
     }
 
@@ -173,7 +176,9 @@ impl Inventory {
             Self::V1(inventory) => {
                 serde_json::to_string(inventory).map_err(|_| ReservationError::InvalidInventory)
             }
-            Self::V2(_) => Err(ReservationError::Unavailable),
+            Self::V2(inventory) => {
+                serde_json::to_string(inventory).map_err(|_| ReservationError::InvalidInventory)
+            }
         }
     }
 }
@@ -321,7 +326,11 @@ mod tests {
     fn reads_an_existing_v2_owner_and_the_shared_route_revision() {
         let mut inventory = Inventory::parse(V2_FIXTURE).unwrap();
         let (reservation, changed) = inventory
-            .claim("contract-test", "84c0d959-a65d-40cd-bbc1-947991ebc532")
+            .claim(
+                "contract-test",
+                "84c0d959-a65d-40cd-bbc1-947991ebc532",
+                &BTreeSet::new(),
+            )
             .unwrap();
         assert!(!changed);
         assert_eq!(reservation.slot_id, "slot-03");
@@ -333,11 +342,15 @@ mod tests {
             "sha256:58996174fa49988129b2eea84abb7183d2a5d6d31a5da8612d04ed2473145c8a"
         );
         assert_eq!(
-            inventory.claim("contract-test", "other-uid").unwrap_err(),
+            inventory
+                .claim("contract-test", "other-uid", &BTreeSet::new())
+                .unwrap_err(),
             ReservationError::ResourceConflict
         );
         assert_eq!(
-            inventory.claim("new-server", "new-uid").unwrap_err(),
+            inventory
+                .claim("new-server", "new-uid", &BTreeSet::new())
+                .unwrap_err(),
             ReservationError::Unavailable
         );
     }
@@ -374,7 +387,9 @@ mod tests {
         });
         let mut inventory = Inventory::parse(&fixture.to_string()).unwrap();
         assert_eq!(
-            inventory.claim("legacy-playit", "new-uid").unwrap_err(),
+            inventory
+                .claim("legacy-playit", "new-uid", &BTreeSet::new())
+                .unwrap_err(),
             ReservationError::ResourceConflict
         );
         fixture["slots"][0]["gameServicePort"] = serde_json::json!(35769);
@@ -491,7 +506,11 @@ mod tests {
     #[test]
     fn recognizes_the_shared_route_revision_without_changing_ownership() {
         let mut inventory = Inventory::parse(FIXTURE).unwrap();
-        let claim = inventory.claim("contract-test", "84c0d959-a65d-40cd-bbc1-947991ebc532");
+        let claim = inventory.claim(
+            "contract-test",
+            "84c0d959-a65d-40cd-bbc1-947991ebc532",
+            &BTreeSet::new(),
+        );
         let (reservation, changed) = claim.unwrap();
         assert!(!changed);
         assert_eq!(reservation.slot_id, "slot-03");
@@ -510,14 +529,20 @@ mod tests {
         slots.reverse();
         let mut inventory = Inventory::parse(&fixture.to_string()).unwrap();
         assert_eq!(
-            inventory.claim("factory", "uid-for-factory").unwrap_err(),
+            inventory
+                .claim("factory", "uid-for-factory", &BTreeSet::new())
+                .unwrap_err(),
             ReservationError::ResourceConflict,
         );
-        let (reservation, changed) = inventory.claim("new-server", "uid-for-new").unwrap();
+        let (reservation, changed) = inventory
+            .claim("new-server", "uid-for-new", &BTreeSet::new())
+            .unwrap();
         assert!(changed);
         assert_eq!(reservation.slot_id, "slot-03");
         assert_eq!(
-            inventory.claim("other-server", "uid-for-new").unwrap_err(),
+            inventory
+                .claim("other-server", "uid-for-new", &BTreeSet::new())
+                .unwrap_err(),
             ReservationError::ResourceConflict,
         );
     }

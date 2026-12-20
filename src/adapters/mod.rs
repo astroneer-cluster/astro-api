@@ -115,8 +115,11 @@ pub async fn serve(config: &Path) -> Result<(), &'static str> {
     let reservations = settings
         .provisioning
         .as_ref()
-        .is_some_and(|config| config.reserve_endpoints)
-        .then(Reservations::in_cluster)
+        .filter(|config| config.reserve_endpoints)
+        .map(|config| {
+            Reservations::in_cluster()
+                .map(|client| client.with_playit_slots(config.playit_slots.clone()))
+        })
         .transpose()?;
     let app = Arc::new(App {
         registry: settings.registry,

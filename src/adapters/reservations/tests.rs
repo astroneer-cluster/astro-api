@@ -70,6 +70,7 @@ impl MockConfigMap {
         let task = tokio::spawn(async move { axum::serve(listener, app).await });
         let client = Reservations {
             kubernetes: KubernetesClient::mock_http(origin.parse().unwrap(), token_file),
+            playit_slots: BTreeSet::new(),
         };
         (client, tmp, task)
     }
@@ -141,6 +142,58 @@ async fn confirms_existing_v2_ownership_without_writing_or_allocating() {
     assert_eq!(
         client.reserve("new-server", "uid-new", deadline).await,
         Err(ReservationError::Unavailable)
+    );
+    assert_eq!(mock.writes.load(Relaxed), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn v2_claim_has_one_winner_and_recovers_an_ambiguous_commit() {
+    let mock = Arc::new(MockConfigMap::new(true, true));
+    let original: Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/reservations-v2.json")).unwrap();
+    mock.document.lock().unwrap()["data"][INVENTORY_KEY] = json!(original.to_string());
+    let (mut client, _tmp, task) = mock.clone().serve().await;
+    client.playit_slots.insert("slot-04".to_owned());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (first, second) = tokio::join!(
+        client.reserve("new-first", "uid-first", deadline),
+        client.reserve("new-second", "uid-second", deadline)
+    );
+    let (winner, server, uid) = match (first, second) {
+        (Ok(winner), Err(ReservationError::NoIngressSlot)) => (winner, "new-first", "uid-first"),
+        (Err(ReservationError::NoIngressSlot), Ok(winner)) => (winner, "new-second", "uid-second"),
+        results => panic!("expected one winner and one exhausted request: {results:?}"),
+    };
+    assert_eq!(winner.slot_id, "slot-04");
+    assert_eq!(winner.port, 35770);
+    assert_eq!(client.reserve(server, uid, deadline).await, Ok(winner));
+    assert_eq!(mock.stale_writes.load(Relaxed), 1);
+    let document = mock.document.lock().unwrap();
+    let updated: Value =
+        serde_json::from_str(document["data"][INVENTORY_KEY].as_str().unwrap()).unwrap();
+    let mut expected = original;
+    expected["slots"][3]["owner"] = json!({"kind":"registration","serverId":server,"uid":uid});
+    assert_eq!(updated, expected);
+    assert_eq!(document["data"]["other"], "preserved");
+    task.abort();
+}
+
+#[tokio::test]
+async fn playit_allowlist_fails_closed_on_wrong_inventory_or_slot() {
+    let mock = Arc::new(MockConfigMap::new(false, false));
+    let (mut client, _tmp, task) = mock.clone().serve().await;
+    client.playit_slots.insert("slot-01".to_owned());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    assert_eq!(
+        client.reserve("new-server", "uid-new", deadline).await,
+        Err(ReservationError::InvalidInventory)
+    );
+    mock.document.lock().unwrap()["data"][INVENTORY_KEY] =
+        json!(include_str!("../../../tests/fixtures/reservations-v2.json"));
+    assert_eq!(
+        client.reserve("new-server", "uid-new", deadline).await,
+        Err(ReservationError::InvalidInventory)
     );
     assert_eq!(mock.writes.load(Relaxed), 0);
     task.abort();

@@ -1,6 +1,9 @@
-use std::{collections::HashSet, net::Ipv4Addr};
+use std::{
+    collections::{BTreeSet, HashSet},
+    net::Ipv4Addr,
+};
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::domain::management::canonical_uuid;
@@ -10,7 +13,7 @@ use super::{
     route_revision, valid_server_id,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct V2Inventory {
     version: u16,
@@ -18,7 +21,7 @@ pub(crate) struct V2Inventory {
     slots: Vec<Slot>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Slot {
     id: String,
@@ -27,10 +30,18 @@ struct Slot {
     listener_port: u16,
     game_service_port: u16,
     advertised_ipv4: Ipv4Addr,
-    #[serde(default, deserialize_with = "read_owner")]
+    #[serde(
+        default,
+        deserialize_with = "read_owner",
+        skip_serializing_if = "Option::is_none"
+    )]
     owner: Option<Owner>,
     ingress: Ingress,
-    #[serde(default, deserialize_with = "read_tunnel_id")]
+    #[serde(
+        default,
+        deserialize_with = "read_tunnel_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     tunnel_id: Option<String>,
     origin_service: String,
     origin_service_port: u16,
@@ -38,7 +49,7 @@ struct Slot {
     advertised_port: u16,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Ingress {
     Direct,
@@ -97,6 +108,40 @@ impl V2Inventory {
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn claim(
+        &mut self,
+        server_id: &str,
+        uid: &str,
+        playit_slots: &BTreeSet<String>,
+    ) -> Result<(Reservation, bool), ReservationError> {
+        if let Some(assignment) = self.confirmed(server_id, uid)? {
+            return Ok((assignment, false));
+        }
+        if playit_slots.is_empty() {
+            return Err(ReservationError::Unavailable);
+        }
+        let eligible: Vec<_> = self
+            .slots
+            .iter_mut()
+            .filter(|slot| {
+                matches!(slot.ingress, Ingress::Playit) && playit_slots.contains(&slot.id)
+            })
+            .collect();
+        if eligible.len() != playit_slots.len() {
+            return Err(ReservationError::InvalidInventory);
+        }
+        let slot = eligible
+            .into_iter()
+            .filter(|slot| slot.owner.is_none())
+            .min_by(|left, right| left.id.cmp(&right.id))
+            .ok_or(ReservationError::NoIngressSlot)?;
+        slot.owner = Some(Owner::Registration {
+            server_id: server_id.to_owned(),
+            uid: uid.to_owned(),
+        });
+        Ok((slot.reservation(server_id, uid), true))
     }
 }
 

@@ -84,6 +84,8 @@ pub(super) struct ProvisioningConfig {
     pub template_revision: String,
     #[serde(default)]
     pub reserve_endpoints: bool,
+    #[serde(default)]
+    pub playit_slots: Vec<String>,
 }
 
 pub(super) struct Settings {
@@ -105,6 +107,18 @@ impl Settings {
             .is_some_and(|config| !valid_caller_id(&config.template_revision))
         {
             return Err("invalid provisioning template revision");
+        }
+        if provisioning.as_ref().is_some_and(|config| {
+            !config.playit_slots.is_empty()
+                && (!config.reserve_endpoints
+                    || config
+                        .playit_slots
+                        .iter()
+                        .any(|slot| !valid_server_id(slot))
+                    || config.playit_slots.iter().collect::<BTreeSet<_>>().len()
+                        != config.playit_slots.len())
+        }) {
+            return Err("invalid Playit provisioning slots");
         }
         if !config.checker_tls.absolute() {
             return Err("checker TLS paths must be absolute");
