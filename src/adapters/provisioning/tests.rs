@@ -5,8 +5,10 @@ use std::{
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::State,
-    http::{HeaderMap, Uri},
+    http::{HeaderMap, Request, Uri},
+    response::IntoResponse,
     routing::{get, patch},
 };
 use reqwest::Url;
@@ -15,7 +17,7 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 use super::*;
 use crate::{
-    adapters::{ApiError, App, auth::Credentials, checker::CheckerClient, players, status},
+    adapters::{ApiError, App, action, auth::Credentials, checker::CheckerClient, players, status},
     domain::{Caller, Permission},
 };
 
@@ -67,7 +69,21 @@ async fn dynamic_checker_resolution_requires_a_live_registration_and_current_gra
     let mut deleting = ready.clone();
     deleting["metadata"]["deletionTimestamp"] = json!("2026-12-20T00:00:00Z");
     let server_path = collection_path();
-    let mock = Router::new()
+    let mut mock = Router::new();
+    for (id, state) in [("failed", "failed"), ("succeeded", "succeeded")] {
+        let mut record = ready.clone();
+        record["metadata"]["name"] = json!(id);
+        record["spec"]["serverId"] = json!(id);
+        record["status"]["state"] = json!(state);
+        if state == "failed" {
+            record["status"]["errorCode"] = json!("route_rejected");
+        }
+        mock = mock.route(
+            &format!("{server_path}/{id}"),
+            get(async move || Json(record)),
+        );
+    }
+    let mock = mock
         .route(
             &format!("{server_path}/factory"),
             get(async move || Json(ready)),
@@ -122,6 +138,16 @@ async fn dynamic_checker_resolution_requires_a_live_registration_and_current_gra
     };
     let token = "viewer-fixture-token-00000000000000001";
     credentials.insert(with_grants, token).unwrap();
+    let operator_token = "operator-fixture-token-00000000000000001";
+    let operator = Caller {
+        id: "operator".to_owned(),
+        can_create: true,
+        permissions: ["factory", "pending", "failed", "succeeded"]
+            .into_iter()
+            .map(|id| (id.to_owned(), Permission::Operate))
+            .collect(),
+    };
+    credentials.insert(operator, operator_token).unwrap();
     let app = Arc::new(App {
         checker: CheckerClient::from_test_client(
             reqwest::Client::builder()
@@ -180,9 +206,43 @@ async fn dynamic_checker_resolution_requires_a_live_registration_and_current_gra
         Err(ApiError::Upstream)
     ));
     assert!(matches!(
-        players(State(app), id(), headers).await,
+        players(State(app.clone()), id(), headers).await,
         Err(ApiError::Upstream)
     ));
+    for id in ["factory", "pending", "failed"] {
+        let request = Request::builder()
+            .method("POST")
+            .header("authorization", format!("Bearer {operator_token}"))
+            .header("idempotency-key", "fixture-action")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"type":"shutdown_server"}"#))
+            .unwrap();
+        let result = action(
+            State(app.clone()),
+            Ok(crate::adapters::AxumPath(id.to_owned())),
+            request,
+        )
+        .await;
+        let error = result.expect_err("action must be rejected");
+        assert!(matches!(error, ApiError::ProvisioningIncomplete), "{id}");
+        assert_eq!(error.into_response().status(), StatusCode::CONFLICT, "{id}");
+    }
+    let mut operator_headers = HeaderMap::new();
+    operator_headers.insert(
+        "authorization",
+        format!("Bearer {operator_token}").parse().unwrap(),
+    );
+    let operator = app.identify(&operator_headers).ok().unwrap();
+    assert!(
+        app.checker_scope(operator, "failed", Permission::View)
+            .await
+            .is_ok()
+    );
+    assert!(
+        app.checker_scope(operator, "succeeded", Permission::Operate)
+            .await
+            .is_ok()
+    );
     task.abort();
 }
 

@@ -256,6 +256,7 @@ paths:
       operationId: submitServerAction
       description: |
         Requires the server's operate grant. The body is limited to 4096 bytes.
+        A dynamic server must have completed provisioning successfully.
         An identical replay with the same actor, server, and key retrieves the
         existing operation. Use the returned Location to poll it. The
         shutdown_server action asks the game process to exit. The planned stop
@@ -295,7 +296,7 @@ paths:
         '404':
           $ref: '#/components/responses/ServerNotFound'
         '409':
-          description: The request key already identifies a different action.
+          description: The request key already identifies a different action or provisioning of the dynamic server is incomplete.
         '413':
           description: The action is larger than 4096 bytes.
         '503':

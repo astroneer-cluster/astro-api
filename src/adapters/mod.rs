@@ -105,6 +105,9 @@ impl App {
             .get(id)
             .filter(|grant| grant.allows(required))
             .ok_or(ApiError::Forbidden)?;
+        if matches!(required, Permission::Operate) && !registration.succeeded() {
+            return Err(ApiError::ProvisioningIncomplete);
+        }
         if !registration.resources_prepared() {
             return Err(ApiError::Upstream);
         }
