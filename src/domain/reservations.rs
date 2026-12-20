@@ -38,6 +38,7 @@ pub struct Reservation {
     pub game_service_port: u16,
     pub advertised_ipv4: Ipv4Addr,
     pub route_revision: String,
+    pub playit: bool,
 }
 
 pub(crate) enum Inventory {
@@ -306,6 +307,7 @@ impl Slot {
             game_service_port: self.game_service_port,
             advertised_ipv4: self.advertised_ipv4,
             route_revision,
+            playit: false,
         }
     }
 }

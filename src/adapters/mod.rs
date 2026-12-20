@@ -39,7 +39,7 @@ use self::{
     checker::{CheckerClient, CheckerError, MAX_ACTION_BYTES},
     config::Settings,
     internal::Scope,
-    provisioning::{KubernetesRegistry, ReservationWorker},
+    provisioning::{KubernetesRegistry, ProvisioningWorker},
     reservations::Reservations,
     router::{RouterClient, RouterError},
 };
@@ -169,7 +169,9 @@ pub async fn serve(config: &Path) -> Result<(), &'static str> {
     let worker = reservations.map(|reservations| {
         tokio::spawn(async move {
             if let Some(registry) = &app.provisioning {
-                ReservationWorker::new(registry, &reservations).run().await;
+                ProvisioningWorker::new(registry, &reservations, app.router.as_ref())
+                    .run()
+                    .await;
             }
         })
     });

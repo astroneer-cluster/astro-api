@@ -31,6 +31,8 @@ async fn mock_server(
         KubernetesRegistry {
             client: KubernetesClient::mock_http(origin.parse().unwrap(), token_file),
             template_revision: "approved-v1".to_owned(),
+            allow_new_registrations: true,
+            template: None,
         },
         directory,
         task,
@@ -120,7 +122,7 @@ async fn status_patch_rejects_stale_resource_versions_and_recreated_uids() {
         .with_state(identity.clone());
     let (client, _temp_dir, task) = mock_server(app).await;
     let registration = registration();
-    let work = registration.reservation_work().unwrap();
+    let work = registration.worker_identity().unwrap();
     let status = || Status::reserving("2026-12-20T00:15:00Z".parse().unwrap());
     assert!(client.patch_status(&work, status()).await.is_ok());
     assert!(client.patch_status(&work, status()).await.is_err());

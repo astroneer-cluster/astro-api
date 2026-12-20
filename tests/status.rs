@@ -32,6 +32,7 @@ use tokio_rustls::{
 const VIEWER_TOKEN: &str = "viewer-fixture-token-00000000000000001";
 const OPERATOR_TOKEN: &str = "operator-fixture-token-00000000000001";
 const OPERATION_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
+const CONFLICT_OPERATION_ID: &str = "router-550e8400-e29b-41d4-a716-446655440001";
 
 #[tokio::test]
 async fn authenticates_and_routes_status_to_only_the_registered_checker() {
@@ -407,6 +408,17 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         json!({"server_id":"second", "operation_id":router_id, "action":"start", "state":"succeeded", "reason":"ready"})
     );
     assert_eq!(router.requests.load(Ordering::Relaxed), 4);
+    let conflict = client
+        .get(format!("{second_api}/operations/{CONFLICT_OPERATION_ID}"))
+        .bearer_auth(OPERATOR_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(conflict).await,
+        json!({"server_id":"second", "operation_id":CONFLICT_OPERATION_ID, "action":"start", "state":"failed", "reason":"resource_conflict"})
+    );
     router.reply.send(Reply::WrongServer).unwrap();
     let response = lifecycle("start", "start-once").send().await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -586,6 +598,13 @@ async fn mock_router_request(
         }
         ("GET", path) if path == format!("/operations/{router_id}") => {
             (StatusCode::OK, "succeeded", json!("ready"))
+        }
+        ("GET", path) if path == format!("/operations/{CONFLICT_OPERATION_ID}") => {
+            return Json(
+                json!({"server_id":"second", "operation_id":CONFLICT_OPERATION_ID,
+                "action":"start", "state":"failed", "reason":"resource_conflict"}),
+            )
+            .into_response();
         }
         _ => return StatusCode::NOT_FOUND.into_response(),
     };

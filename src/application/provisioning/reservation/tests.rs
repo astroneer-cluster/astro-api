@@ -27,8 +27,8 @@ impl Backend for FakeBackend {
         _deadline: Instant,
     ) -> Result<Reservation, ReservationError> {
         self.reserve_calls.fetch_add(1, Relaxed);
-        assert_eq!(work.id, "factory");
-        assert_eq!(work.uid, "fixture-uid");
+        assert_eq!(work.identity.id, "factory");
+        assert_eq!(work.identity.uid, "fixture-uid");
         if let Some(error) = self.errors.lock().unwrap().pop() {
             return Err(error);
         }
@@ -41,13 +41,13 @@ impl Backend for FakeBackend {
         _deadline: Instant,
     ) -> Result<Option<Reservation>, ReservationError> {
         self.confirm_calls.fetch_add(1, Relaxed);
-        assert_eq!(work.id, "factory");
-        assert_eq!(work.uid, "fixture-uid");
+        assert_eq!(work.identity.id, "factory");
+        assert_eq!(work.identity.uid, "fixture-uid");
         self.observation.lock().unwrap().take().unwrap_or(Ok(None))
     }
 
     async fn persist(&self, work: &ReservationWork<'_>, status: Status) -> Result<(), Unavailable> {
-        assert_eq!(work.resource_version, "42");
+        assert_eq!(work.identity.resource_version, "42");
         if self.status_conflict.swap(false, Relaxed) {
             return Err(Unavailable);
         }
@@ -68,6 +68,7 @@ fn assignment() -> Reservation {
         game_service_port: 8777,
         advertised_ipv4: "192.0.2.1".parse().unwrap(),
         route_revision: "sha256:fixture".to_owned(),
+        playit: false,
     }
 }
 

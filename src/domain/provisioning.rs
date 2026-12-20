@@ -12,6 +12,7 @@ use super::{
 
 pub const GROUP_VERSION: &str = "games.astroneer-cluster.github.io/v1alpha1";
 pub const NAMESPACE: &str = "astro-servers";
+pub(crate) const PROVISIONER_ACTOR: &str = "astro-provisioner";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,7 +60,7 @@ pub struct Specification {
 pub(crate) struct Status {
     state: State,
     stage: Stage,
-    deadline: DateTime<Utc>,
+    pub(crate) deadline: DateTime<Utc>,
     endpoint: Option<Endpoint>,
     route_revision: Option<String>,
     #[serde(default)]
@@ -67,6 +68,8 @@ pub(crate) struct Status {
     error_code: Option<ErrorCode>,
     #[serde(default)]
     external_join: ExternalJoin,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) startup_operation_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -187,17 +190,7 @@ impl Registration {
     }
 
     pub(crate) fn reservation_work(&self) -> Option<ReservationWork<'_>> {
-        let id = &self.metadata.name;
-        let uid = self.metadata.uid.as_deref()?;
-        let resource_version = self.metadata.resource_version.as_deref()?;
-        if resource_version.trim().is_empty()
-            || self.metadata.deletion_timestamp.is_some()
-            || !self.valid_for(id)
-            || !valid_registration_owner(id, uid)
-        {
-            return None;
-        }
-
+        let identity = self.worker_identity()?;
         let phase = match &self.status {
             None => ReservationPhase::Initialize,
             Some(status)
@@ -219,12 +212,35 @@ impl Registration {
             }
             Some(_) => return None,
         };
-        Some(ReservationWork {
+        Some(ReservationWork { identity, phase })
+    }
+
+    pub(crate) fn worker_identity(&self) -> Option<RegistrationIdentity<'_>> {
+        let id = &self.metadata.name;
+        let uid = self.metadata.uid.as_deref()?;
+        let resource_version = self.metadata.resource_version.as_deref()?;
+        if resource_version.trim().is_empty()
+            || self.metadata.deletion_timestamp.is_some()
+            || !self.valid_for(id)
+            || !valid_registration_owner(id, uid)
+        {
+            return None;
+        }
+
+        Some(RegistrationIdentity {
             id,
             uid,
             resource_version,
-            phase,
         })
+    }
+
+    pub(crate) fn active_reconciliation(&self) -> Option<(Stage, &Status)> {
+        self.status
+            .as_ref()
+            .filter(|status| {
+                status.state == State::Running && status.stage != Stage::ReserveEndpoint
+            })
+            .map(|status| (status.stage, status))
     }
 
     pub fn succeeded(&self) -> bool {
@@ -252,10 +268,14 @@ impl Registration {
     }
 }
 
-pub(crate) struct ReservationWork<'a> {
+pub(crate) struct RegistrationIdentity<'a> {
     pub id: &'a str,
     pub uid: &'a str,
     pub resource_version: &'a str,
+}
+
+pub(crate) struct ReservationWork<'a> {
+    pub identity: RegistrationIdentity<'a>,
     pub phase: ReservationPhase,
 }
 
@@ -267,6 +287,51 @@ pub(crate) enum ReservationPhase {
 }
 
 impl Status {
+    pub(crate) fn matches_playit(&self, assignment: &Reservation) -> bool {
+        assignment.playit
+            && self.endpoint.is_some_and(|endpoint| {
+                endpoint.ipv4 == assignment.ipv4 && endpoint.port == assignment.port
+            })
+            && self.route_revision.as_deref() == Some(assignment.route_revision.as_str())
+    }
+
+    pub(crate) fn prepared(&self) -> Self {
+        Self {
+            stage: Stage::InstallRoute,
+            resources_prepared: true,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn installed(&self) -> Self {
+        Self {
+            stage: Stage::StartServer,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn starting(&self, operation_id: String) -> Self {
+        Self {
+            startup_operation_id: Some(operation_id),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn succeeded(&self) -> Self {
+        Self {
+            state: State::Succeeded,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn failed(&self, code: ErrorCode) -> Self {
+        Self {
+            state: State::Failed,
+            error_code: Some(code),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn reserving(deadline: DateTime<Utc>) -> Self {
         Self {
             state: State::Running,
@@ -277,6 +342,7 @@ impl Status {
             resources_prepared: false,
             error_code: None,
             external_join: ExternalJoin::Unverified,
+            startup_operation_id: None,
         }
     }
 
@@ -321,5 +387,9 @@ impl Status {
                 || self.resources_prepared)
             && (self.state != State::Succeeded || self.stage == Stage::StartServer)
             && (self.state == State::Failed) == self.error_code.is_some()
+            && self.startup_operation_id.as_deref().is_none_or(|id| {
+                self.stage == Stage::StartServer
+                    && id.strip_prefix("router-").is_some_and(canonical_uuid)
+            })
     }
 }

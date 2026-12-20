@@ -9,17 +9,23 @@ use serde_json::{Value, json};
 use tokio::time::{MissedTickBehavior, interval};
 
 use crate::{
-    application::provisioning::{CreateError, Registry, Unavailable, reservation},
+    application::provisioning::{CreateError, Registry, Unavailable, reconcile, reservation},
     domain::{
-        provisioning::{GROUP_VERSION, NAMESPACE, Registration, ReservationWork, Status},
+        provisioning::{
+            ErrorCode, GROUP_VERSION, NAMESPACE, Registration, RegistrationIdentity,
+            ReservationWork, Status,
+        },
         reservations::{Reservation, ReservationError},
         valid_server_id,
     },
 };
 
+mod workloads;
+use workloads::{PrepareError, Template};
+
 use super::{
     config::ProvisioningConfig, internal::read_json, kubernetes::KubernetesClient,
-    reservations::Reservations,
+    reservations::Reservations, router::RouterClient,
 };
 
 const MAX_REGISTRATION_BYTES: usize = 256 * 1024;
@@ -48,13 +54,23 @@ struct PageMetadata {
 pub(super) struct KubernetesRegistry {
     client: KubernetesClient,
     pub template_revision: String,
+    allow_new_registrations: bool,
+    template: Option<Template>,
 }
 
 impl KubernetesRegistry {
     pub(super) fn new(config: ProvisioningConfig) -> Result<Self, &'static str> {
+        let template = config
+            .template_file
+            .as_deref()
+            .filter(|_| config.reconcile_servers)
+            .map(|path| Template::load(path, &config.template_revision))
+            .transpose()?;
         Ok(Self {
             client: KubernetesClient::in_cluster()?,
             template_revision: config.template_revision,
+            allow_new_registrations: config.allow_new_registrations,
+            template,
         })
     }
 
@@ -107,7 +123,7 @@ impl KubernetesRegistry {
 
     async fn patch_status(
         &self,
-        work: &ReservationWork<'_>,
+        work: &RegistrationIdentity<'_>,
         status: Status,
     ) -> Result<(), Unavailable> {
         let url_path = format!("{}/{}/status", collection_path(), work.id);
@@ -137,6 +153,9 @@ impl KubernetesRegistry {
 
 impl Registry for KubernetesRegistry {
     async fn create(&self, requested: Registration) -> Result<Registration, CreateError> {
+        if !self.allow_new_registrations {
+            return Err(CreateError::Paused);
+        }
         let body = serde_json::to_vec(&requested).map_err(|_| CreateError::Unavailable)?;
         let response = self
             .request(Method::POST, None)
@@ -177,17 +196,27 @@ impl Registry for KubernetesRegistry {
     }
 }
 
-pub(super) struct ReservationWorker<'a> {
+pub(super) struct ProvisioningWorker<'a> {
     registry: &'a KubernetesRegistry,
     reservations: &'a Reservations,
+    router: Option<&'a RouterClient>,
 }
 
-impl<'a> ReservationWorker<'a> {
-    pub(super) fn new(registry: &'a KubernetesRegistry, reservations: &'a Reservations) -> Self {
+impl<'a> ProvisioningWorker<'a> {
+    pub(super) fn new(
+        registry: &'a KubernetesRegistry,
+        reservations: &'a Reservations,
+        router: Option<&'a RouterClient>,
+    ) -> Self {
         Self {
             registry,
             reservations,
+            router,
         }
+    }
+
+    fn router(&self) -> Result<&RouterClient, reconcile::StageError> {
+        self.router.ok_or(reconcile::StageError::Retry)
     }
 
     pub(super) async fn run(self) {
@@ -206,8 +235,11 @@ impl<'a> ReservationWorker<'a> {
             let page = self.registry.list_page(&continuation).await?;
             for item in page.items {
                 if let Ok(registration) = serde_json::from_value::<Registration>(item) {
-                    let _ =
-                        reservation::reconcile(self, &registration, SystemTime::now().into()).await;
+                    let observed_at = SystemTime::now().into();
+                    let _ = reservation::reconcile(self, &registration, observed_at).await;
+                    if self.registry.template.is_some() {
+                        let _ = reconcile::reconcile(self, &registration, observed_at).await;
+                    }
                 }
             }
             let Some(next) = page.metadata.continuation.filter(|value| !value.is_empty()) else {
@@ -221,13 +253,95 @@ impl<'a> ReservationWorker<'a> {
     }
 }
 
-impl reservation::Backend for ReservationWorker<'_> {
+impl reconcile::Backend for ProvisioningWorker<'_> {
+    async fn assigned(
+        &self,
+        identity: &RegistrationIdentity<'_>,
+        deadline: Instant,
+    ) -> Result<Option<Reservation>, ReservationError> {
+        self.reservations
+            .confirm(identity.id, identity.uid, deadline)
+            .await
+    }
+
+    async fn prepare(
+        &self,
+        identity: &RegistrationIdentity<'_>,
+        revision: &str,
+        assignment: &Reservation,
+    ) -> Result<(), reconcile::StageError> {
+        let template = self
+            .registry
+            .template
+            .as_ref()
+            .ok_or(reconcile::StageError::Retry)?;
+        template
+            .prepare(&self.registry.client, identity, revision, assignment)
+            .await
+            .map_err(stage_error)
+    }
+
+    async fn route(
+        &self,
+        identity: &RegistrationIdentity<'_>,
+        revision: &str,
+    ) -> Result<reconcile::RouteProgress, reconcile::StageError> {
+        self.router()?.route_progress(identity, revision).await
+    }
+
+    async fn start(
+        &self,
+        identity: &RegistrationIdentity<'_>,
+        revision: &str,
+        key: &str,
+    ) -> Result<reconcile::InitialStart, reconcile::StageError> {
+        workloads::verify_ready_credential(&self.registry.client, identity)
+            .await
+            .map_err(stage_error)?;
+        self.router()?
+            .submit_provisioning_start(identity, revision, key)
+            .await
+    }
+
+    async fn operation(
+        &self,
+        identity: &RegistrationIdentity<'_>,
+        revision: &str,
+        operation_id: &str,
+    ) -> Result<reconcile::InitialStart, reconcile::StageError> {
+        self.router()?
+            .provisioning_operation(identity, revision, operation_id)
+            .await
+    }
+
+    async fn persist(
+        &self,
+        identity: &RegistrationIdentity<'_>,
+        status: Status,
+    ) -> Result<(), Unavailable> {
+        self.registry.patch_status(identity, status).await
+    }
+}
+
+fn stage_error(error: PrepareError) -> reconcile::StageError {
+    match error {
+        PrepareError::Unavailable => reconcile::StageError::Retry,
+        PrepareError::ResourceConflict => {
+            reconcile::StageError::Failed(ErrorCode::ResourceConflict)
+        }
+        PrepareError::AdmissionDenied => reconcile::StageError::Failed(ErrorCode::AdmissionDenied),
+    }
+}
+
+impl reservation::Backend for ProvisioningWorker<'_> {
     async fn reserve(
         &self,
         work: &ReservationWork<'_>,
         deadline: Instant,
     ) -> Result<Reservation, ReservationError> {
-        self.reservations.reserve(work.id, work.uid, deadline).await
+        self.reservations
+            .reserve(work.identity.id, work.identity.uid, deadline)
+            .await
     }
 
     async fn confirm(
@@ -235,11 +349,13 @@ impl reservation::Backend for ReservationWorker<'_> {
         work: &ReservationWork<'_>,
         deadline: Instant,
     ) -> Result<Option<Reservation>, ReservationError> {
-        self.reservations.confirm(work.id, work.uid, deadline).await
+        self.reservations
+            .confirm(work.identity.id, work.identity.uid, deadline)
+            .await
     }
 
     async fn persist(&self, work: &ReservationWork<'_>, status: Status) -> Result<(), Unavailable> {
-        self.registry.patch_status(work, status).await
+        self.registry.patch_status(&work.identity, status).await
     }
 }
 

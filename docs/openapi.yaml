@@ -6,8 +6,8 @@ info:
     Checker and lifecycle routes accept operator-provisioned bearer credentials.
     They select an upstream from the registered server ID and configured destination.
     Caller identity and grants come from the verified credential. Durable server
-    provisioning intake is available through an optional deployment configuration.
-    Its reconciliation remains planned. If a future browser session uses cookies, state-changing
+    provisioning intake and Playit v2 reconciliation use optional deployment configuration.
+    If a future browser session uses cookies, state-changing
     requests require CSRF validation.
 
     When handled or forwarded, `Idempotency-Key` is scoped to the authenticated
@@ -38,6 +38,7 @@ paths:
         Retrying with the same caller, server ID, key, and request returns the
         recorded operation. If acceptance is uncertain, retry with the original
         key and payload. The idempotency record lasts as long as the registration.
+        When new registrations are paused, matching replays remain available.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -417,7 +418,7 @@ components:
         reason:
           oneOf:
             - type: string
-              enum: [maintenance, startup_timeout, stop_timeout, ready, stopped, retry_exhausted]
+              enum: [maintenance, startup_timeout, stop_timeout, ready, stopped, retry_exhausted, resource_conflict]
             - type: 'null'
     OnlinePlayer:
       type: object
@@ -671,7 +672,7 @@ components:
           type: string
           enum: [reserve_endpoint, prepare_resources, install_route, start_server]
         endpoint:
-          description: Game endpoint, present once reserved.
+          description: Game endpoint, present once reserved. Port is the preallocated UDP port for Playit v2 and 8777 for Direct v1.
           type: object
           required: [ipv4, port]
           properties:
@@ -714,14 +715,14 @@ components:
         state: pending
         external_join: unverified
     SuccessfulProvisioningOperation:
-      summary: Game ready with an installed route
+      summary: Game ready with an installed Playit route
       value:
         server_id: factory
         operation_id: api-550e8400-e29b-41d4-a716-446655440000
         state: succeeded
         endpoint:
           ipv4: 192.0.2.17
-          port: 8777
+          port: 35769
         external_join: unverified
     FailedProvisioningOperation:
       summary: Provisioning ended because all ingress slots are reserved
