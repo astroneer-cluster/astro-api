@@ -89,7 +89,7 @@ pub(crate) async fn reconcile(
     let deadline = Instant::now() + remaining;
     let result = tokio::time::timeout_at(deadline.into(), async {
         let assignment = match backend.assigned(&identity, deadline).await {
-            Ok(Some(assignment)) if status.matches_playit(&assignment) => assignment,
+            Ok(Some(assignment)) if status.matches_assignment(&assignment) => assignment,
             Ok(_) | Err(ReservationError::ResourceConflict) => {
                 return Err(StageError::Failed(ErrorCode::ResourceConflict));
             }
@@ -158,10 +158,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::domain::reservations::{Inventory, SlotPool};
 
     const FIXTURE: &str = include_str!("../../../tests/fixtures/first-start.json");
+    const DIRECT_INVENTORY: &str = include_str!("../../../tests/fixtures/reservations.json");
 
     struct TestBackend {
+        direct: bool,
         route: Mutex<RouteProgress>,
         keys: Mutex<Vec<String>>,
         writes: Mutex<Vec<Value>>,
@@ -178,6 +181,13 @@ mod tests {
             let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
             let registration = &fixture["registration"];
             assert_eq!(identity.uid, registration["metadata"]["uid"]);
+            if self.direct {
+                return Inventory::parse(DIRECT_INVENTORY)?.confirmed(
+                    identity.id,
+                    identity.uid,
+                    &SlotPool::DirectV1(["slot-03".to_owned()].into()),
+                );
+            }
             Ok(Some(Reservation {
                 slot_id: fixture["slotId"].as_str().unwrap().to_owned(),
                 ipv4: "192.0.2.3".parse().unwrap(),
@@ -199,7 +209,14 @@ mod tests {
             revision: &str,
             _: &Reservation,
         ) -> Result<(), StageError> {
-            assert_eq!(revision, "playit-v2-1");
+            assert_eq!(
+                revision,
+                if self.direct {
+                    "direct-v1-1"
+                } else {
+                    "playit-v2-1"
+                }
+            );
             *self.prepared.lock().unwrap() += 1;
             Ok(())
         }
@@ -264,7 +281,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restarts_between_stages_and_reuses_the_durable_start() {
+    async fn playit_restarts_between_stages_and_reuses_the_durable_start() {
+        recover_stages(false).await;
+    }
+
+    #[tokio::test]
+    async fn direct_v1_restarts_between_stages_and_reuses_the_durable_start() {
+        recover_stages(true).await;
+    }
+
+    async fn recover_stages(direct: bool) {
         let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
         let mut registration = fixture["registration"].clone();
         let operation = registration["status"]
@@ -274,7 +300,14 @@ mod tests {
             .unwrap();
         registration["status"]["stage"] = json!("prepare_resources");
         registration["status"]["resourcesPrepared"] = json!(false);
+        if direct {
+            registration["spec"]["templateRevision"] = json!("direct-v1-1");
+            registration["status"]["endpoint"]["port"] = json!(8777);
+            registration["status"]["routeRevision"] =
+                json!("sha256:4f869d4f472e11047c633097472045c06dc51379a006ed8e6d6c83abffbf7171");
+        }
         let backend = TestBackend {
+            direct,
             route: Mutex::new(RouteProgress::Pending),
             keys: Mutex::new(Vec::new()),
             writes: Mutex::new(Vec::new()),

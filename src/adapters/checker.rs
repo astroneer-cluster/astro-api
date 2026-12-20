@@ -29,6 +29,11 @@ impl CheckerClient {
         internal::client(tls).map(Self)
     }
 
+    #[cfg(test)]
+    pub(super) fn from_test_client(client: Client) -> Self {
+        Self(client)
+    }
+
     fn request(&self, method: Method, scope: &Scope<'_>, path: &str) -> RequestBuilder {
         internal::request(&self.0, method, &scope.origin, scope, path)
     }

@@ -95,7 +95,9 @@ paths:
       tags: [Server reads]
       summary: Get server status
       operationId: getServerStatus
-      description: Requires per-server view permission. Reads status from the selected checker.
+      description: >-
+        Requires per-server view permission. Reads status from the selected checker
+        for a static server or a live dynamic registration with prepared resources.
       security:
         - OperatorBearer: []
       responses:
@@ -130,7 +132,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/StatusError'
         '503':
-          description: The checker is unavailable or its response is invalid.
+          description: The registry or checker is unavailable, the response is invalid, or provisioning has yet to prepare the workload.
           content:
             application/json:
               schema:

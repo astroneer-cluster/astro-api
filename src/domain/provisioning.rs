@@ -249,6 +249,16 @@ impl Registration {
             .is_some_and(|status| status.state == State::Succeeded)
     }
 
+    pub fn deleting(&self) -> bool {
+        self.metadata.deletion_timestamp.is_some()
+    }
+
+    pub fn resources_prepared(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|status| status.resources_prepared)
+    }
+
     pub fn operation(self) -> Operation {
         let status = self.status;
         Operation {
@@ -287,12 +297,10 @@ pub(crate) enum ReservationPhase {
 }
 
 impl Status {
-    pub(crate) fn matches_playit(&self, assignment: &Reservation) -> bool {
-        assignment.playit
-            && self.endpoint.is_some_and(|endpoint| {
-                endpoint.ipv4 == assignment.ipv4 && endpoint.port == assignment.port
-            })
-            && self.route_revision.as_deref() == Some(assignment.route_revision.as_str())
+    pub(crate) fn matches_assignment(&self, assignment: &Reservation) -> bool {
+        self.endpoint.is_some_and(|endpoint| {
+            endpoint.ipv4 == assignment.ipv4 && endpoint.port == assignment.port
+        }) && self.route_revision.as_deref() == Some(assignment.route_revision.as_str())
     }
 
     pub(crate) fn prepared(&self) -> Self {

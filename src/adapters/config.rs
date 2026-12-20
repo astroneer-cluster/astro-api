@@ -9,7 +9,8 @@ use reqwest::Url;
 use serde::Deserialize;
 
 use crate::domain::{
-    Caller, Permission, provisioning::PROVISIONER_ACTOR, valid_caller_id, valid_server_id,
+    Caller, Permission, provisioning::PROVISIONER_ACTOR, reservations::SlotPool, valid_caller_id,
+    valid_server_id,
 };
 
 use super::auth::Credentials;
@@ -90,9 +91,28 @@ pub(super) struct ProvisioningConfig {
     pub reserve_endpoints: bool,
     #[serde(default)]
     pub playit_slots: Vec<String>,
+    #[serde(default)]
+    pub direct_slots: Vec<String>,
     pub template_file: Option<PathBuf>,
     #[serde(default)]
     pub reconcile_servers: bool,
+}
+
+impl ProvisioningConfig {
+    pub(super) fn slot_pool(&self) -> SlotPool {
+        if !self.direct_slots.is_empty() {
+            SlotPool::DirectV1(self.direct_slots.iter().cloned().collect())
+        } else if !self.playit_slots.is_empty() {
+            SlotPool::PlayitV2(self.playit_slots.iter().cloned().collect())
+        } else {
+            SlotPool::Legacy
+        }
+    }
+}
+
+fn valid_slots(slots: &[String]) -> bool {
+    slots.iter().all(|slot| valid_server_id(slot))
+        && slots.iter().collect::<BTreeSet<_>>().len() == slots.len()
 }
 
 fn accept_registrations() -> bool {
@@ -120,14 +140,11 @@ impl Settings {
             return Err("invalid provisioning template revision");
         }
         if provisioning.as_ref().is_some_and(|config| {
-            config
-                .playit_slots
-                .iter()
-                .any(|slot| !valid_server_id(slot))
-                || config.playit_slots.iter().collect::<BTreeSet<_>>().len()
-                    != config.playit_slots.len()
+            !valid_slots(&config.playit_slots)
+                || !valid_slots(&config.direct_slots)
+                || (!config.playit_slots.is_empty() && !config.direct_slots.is_empty())
         }) {
-            return Err("invalid Playit provisioning slots");
+            return Err("invalid provisioning slots");
         }
         if provisioning.as_ref().is_some_and(|provision| {
             provision
@@ -136,7 +153,8 @@ impl Settings {
                 .is_some_and(|path| !path.is_absolute())
                 || (provision.reconcile_servers
                     && (!provision.reserve_endpoints
-                        || provision.playit_slots.is_empty()
+                        || (provision.playit_slots.is_empty()
+                            && provision.direct_slots.is_empty())
                         || provision.template_file.is_none()
                         || config.router_control.is_none()))
         }) {

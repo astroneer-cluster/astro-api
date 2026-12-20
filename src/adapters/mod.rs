@@ -77,6 +77,40 @@ impl App {
         self.router.as_ref().ok_or(ApiError::Upstream)
     }
 
+    async fn checker_scope<'a>(
+        &'a self,
+        caller: &'a Caller,
+        id: &'a str,
+        required: Permission,
+    ) -> Result<Scope<'a>, ApiError> {
+        if self.registry.contains_key(id) {
+            let scope = self.scope(caller, id)?;
+            return scope
+                .permission
+                .allows(required)
+                .then_some(scope)
+                .ok_or(ApiError::Forbidden);
+        }
+        let registry = self
+            .provisioning
+            .as_ref()
+            .filter(|_| valid_server_id(id))
+            .ok_or(ApiError::NotFound)?;
+        let registration = intake::read(registry, id)
+            .await?
+            .filter(|registration| !registration.deleting())
+            .ok_or(ApiError::NotFound)?;
+        let permission = *caller
+            .permissions
+            .get(id)
+            .filter(|grant| grant.allows(required))
+            .ok_or(ApiError::Forbidden)?;
+        if !registration.resources_prepared() {
+            return Err(ApiError::Upstream);
+        }
+        dynamic_scope(caller, permission, id)
+    }
+
     async fn lifecycle_scope<'a>(
         &'a self,
         caller: &'a Caller,
@@ -99,15 +133,23 @@ impl App {
                 intake::LifecycleError::Pending => ApiError::ProvisioningIncomplete,
             },
         )?;
-        let origin = Url::parse(&format!("https://{id}-checker.astro-servers.svc:8444"))
-            .map_err(|_| ApiError::Upstream)?;
-        Ok(Scope {
-            origin,
-            caller,
-            permission,
-            server_id: id,
-        })
+        dynamic_scope(caller, permission, id)
     }
+}
+
+fn dynamic_scope<'a>(
+    caller: &'a Caller,
+    permission: Permission,
+    id: &'a str,
+) -> Result<Scope<'a>, ApiError> {
+    let origin = Url::parse(&format!("https://{id}-checker.astro-servers.svc:8444"))
+        .map_err(|_| ApiError::Upstream)?;
+    Ok(Scope {
+        origin,
+        caller,
+        permission,
+        server_id: id,
+    })
 }
 
 pub async fn serve(config: &Path) -> Result<(), &'static str> {
@@ -116,10 +158,7 @@ pub async fn serve(config: &Path) -> Result<(), &'static str> {
         .provisioning
         .as_ref()
         .filter(|config| config.reserve_endpoints)
-        .map(|config| {
-            Reservations::in_cluster()
-                .map(|client| client.with_playit_slots(config.playit_slots.clone()))
-        })
+        .map(|config| Reservations::in_cluster().map(|client| client.with_pool(config.slot_pool())))
         .transpose()?;
     let app = Arc::new(App {
         registry: settings.registry,
@@ -217,7 +256,9 @@ async fn status(
     let caller = app.identify(&headers)?;
     let AxumPath(id) = id.map_err(|_| ApiError::NotFound)?;
     Ok(no_store(
-        app.checker.status(&app.scope(caller, &id)?).await?,
+        app.checker
+            .status(&app.checker_scope(caller, &id, Permission::View).await?)
+            .await?,
     ))
 }
 
@@ -229,7 +270,9 @@ async fn players(
     let caller = app.identify(&headers)?;
     let AxumPath(id) = id.map_err(|_| ApiError::NotFound)?;
     Ok(no_store(
-        app.checker.players(&app.scope(caller, &id)?).await?,
+        app.checker
+            .players(&app.checker_scope(caller, &id, Permission::View).await?)
+            .await?,
     ))
 }
 
@@ -240,7 +283,11 @@ async fn saves(
 ) -> Result<Response, ApiError> {
     let caller = app.identify(&headers)?;
     let AxumPath(id) = id.map_err(|_| ApiError::NotFound)?;
-    Ok(no_store(app.checker.saves(&app.scope(caller, &id)?).await?))
+    Ok(no_store(
+        app.checker
+            .saves(&app.checker_scope(caller, &id, Permission::View).await?)
+            .await?,
+    ))
 }
 
 async fn action(
@@ -250,10 +297,7 @@ async fn action(
 ) -> Result<Response, ApiError> {
     let caller = app.identify(request.headers())?;
     let AxumPath(id) = id.map_err(|_| ApiError::NotFound)?;
-    let scope = app.scope(caller, &id)?;
-    if !matches!(scope.permission, Permission::Operate) {
-        return Err(ApiError::Forbidden);
-    }
+    let scope = app.checker_scope(caller, &id, Permission::Operate).await?;
     let key = idempotency_key(request.headers())?.to_owned();
     let Json(action) = Json::<Action>::from_request(request, &())
         .await
@@ -290,8 +334,12 @@ async fn operation(
     match OperationRef::parse(&operation_id) {
         Some(OperationRef::Checker(checker_id)) => {
             let scope = app
-                .scope(caller, &server_id)
-                .map_err(|_| ApiError::NotFound)?;
+                .checker_scope(caller, &server_id, Permission::View)
+                .await
+                .map_err(|error| match error {
+                    ApiError::Forbidden => ApiError::NotFound,
+                    error => error,
+                })?;
             let result = app.checker.operation(&scope, checker_id).await?;
             Ok(no_store(json!({
                 "server_id": server_id, "operation_id": operation_id, "state": result.state,

@@ -1,14 +1,11 @@
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use reqwest::{Method, StatusCode, header};
 use serde_json::Value;
 
 use super::{internal::read_json, kubernetes::KubernetesClient};
 use crate::domain::reservations::{
-    Inventory, Reservation, ReservationError, valid_registration_owner,
+    Inventory, Reservation, ReservationError, SlotPool, valid_registration_owner,
 };
 
 const PATH: &str = "/api/v1/namespaces/astro-servers/configmaps/astro-route-reservations";
@@ -18,19 +15,19 @@ const MAX_CONFIG_MAP_RESPONSE: usize = 2 * 1024 * 1024;
 /// Client for the precreated endpoint reservation inventory.
 pub struct Reservations {
     kubernetes: KubernetesClient,
-    playit_slots: BTreeSet<String>,
+    pool: SlotPool,
 }
 
 impl Reservations {
     pub fn in_cluster() -> Result<Self, &'static str> {
         Ok(Self {
             kubernetes: KubernetesClient::in_cluster()?,
-            playit_slots: BTreeSet::new(),
+            pool: SlotPool::default(),
         })
     }
 
-    pub(super) fn with_playit_slots(mut self, slots: impl IntoIterator<Item = String>) -> Self {
-        self.playit_slots = slots.into_iter().collect();
+    pub(super) fn with_pool(mut self, pool: SlotPool) -> Self {
+        self.pool = pool;
         self
     }
 
@@ -59,7 +56,7 @@ impl Reservations {
         validate_request(server_id, uid, deadline)?;
         tokio::time::timeout_at(deadline.into(), async {
             let document = self.read().await?;
-            parse_inventory(&document)?.confirmed(server_id, uid)
+            parse_inventory(&document)?.confirmed(server_id, uid, &self.pool)
         })
         .await
         .map_err(|_| ReservationError::DeadlineExceeded)?
@@ -74,8 +71,7 @@ impl Reservations {
         loop {
             let mut document = self.read().await?;
             let mut inventory = parse_inventory(&document)?;
-            let (reservation, requires_update) =
-                inventory.claim(server_id, uid, &self.playit_slots)?;
+            let (reservation, requires_update) = inventory.claim(server_id, uid, &self.pool)?;
             if !requires_update {
                 return Ok(reservation);
             }

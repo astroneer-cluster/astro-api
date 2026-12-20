@@ -16,6 +16,10 @@ pub enum Permission {
 }
 
 impl Permission {
+    pub fn allows(self, required: Self) -> bool {
+        !matches!((self, required), (Self::View, Self::Operate))
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::View => "view",

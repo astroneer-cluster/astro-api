@@ -108,6 +108,9 @@ fn substitute(
 ) -> Result<(), PrepareError> {
     match value {
         Value::String(text) if text == "${PORT}" => *value = json!(assignment.port),
+        Value::String(text) if text == "${GAME_SERVICE_PORT}" => {
+            *value = json!(assignment.game_service_port);
+        }
         Value::String(text) => {
             *text = text
                 .replace("${SERVER_ID}", identity.id)
@@ -333,6 +336,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::domain::reservations::{Inventory, SlotPool};
 
     #[tokio::test]
     async fn recovers_a_committed_create_and_rejects_a_foreign_workload() {
@@ -376,7 +380,7 @@ mod tests {
                     "v1",
                     "Service",
                     "${SERVER_ID}-game",
-                    json!({"ports":[{"port":"${PORT}"}]}),
+                    json!({"ports":[{"port":"${GAME_SERVICE_PORT}","targetPort":"${PORT}"}]}),
                 ),
                 object(
                     "v1",
@@ -397,6 +401,21 @@ mod tests {
         let rendered = template.render(&identity, &assignment).unwrap();
         assert_eq!(rendered[2].expected["spec"]["ports"][0]["port"], 35770);
         assert_eq!(rendered[0].expected["data"]["SERVER_PORT"], "35770");
+        let direct = Inventory::parse(include_str!("../../../tests/fixtures/reservations.json"))
+            .unwrap()
+            .confirmed(
+                "contract-test",
+                "84c0d959-a65d-40cd-bbc1-947991ebc532",
+                &SlotPool::Legacy,
+            )
+            .unwrap()
+            .unwrap();
+        let rendered_direct = template.render(&identity, &direct).unwrap();
+        assert_eq!(
+            rendered_direct[2].expected["spec"]["ports"][0],
+            json!({"port":8778,"targetPort":8777})
+        );
+        assert_eq!(rendered_direct[0].expected["data"]["SERVER_PORT"], "8777");
         let mut objects = HashMap::new();
         for item in &rendered[1..] {
             let mut found = item.expected.clone();
@@ -410,6 +429,17 @@ mod tests {
             },"data":{"registrationUid":identity.uid,"secretName":"test-world-checker-health-tls",
                 "dnsName":"test-world-checker.astro-servers.svc","notAfter":"2099-12-20T00:00:00Z"}
         }));
+        let claim_path =
+            format!("/api/v1/namespaces/{NAMESPACE}/persistentvolumeclaims/saved-test-world-0");
+        let claim = json!({
+            "apiVersion":"v1", "kind":"PersistentVolumeClaim", "metadata":{
+                "name":"saved-test-world-0", "namespace":NAMESPACE, "uid":"claim-uid", "labels":{
+                    "app.kubernetes.io/name":"astroneer-game", "app.kubernetes.io/instance":identity.id,
+                    REGISTRATION_LABEL:identity.uid
+                }
+            }, "spec":{"storageClassName":"local-path","volumeName":"bound-pv"}, "status":{"phase":"Bound"}
+        });
+        objects.insert(claim_path.clone(), claim.clone());
         let state = Arc::new(Mutex::new(objects));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -425,6 +455,7 @@ mod tests {
                 .await,
             Ok(())
         );
+        assert_eq!(state.lock().unwrap()[&claim_path], claim);
         assert_eq!(
             template
                 .prepare(&client, &identity, "playit-v2-1", &assignment)
