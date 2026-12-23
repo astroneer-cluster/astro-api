@@ -47,3 +47,7 @@ For assignments from the orchestrator involving authentication, authorization, o
 - Apply Clean Code to make registered servers and allowed API paths clear in the source. Forward requests only to configured upstreams and exclude user-supplied URLs.
 - Integrate with the existing user authentication system and keep sessions and tokens out of output and logs. Use separate permissions for router control and checker management.
 - Run `cargo fmt --check`, `cargo test --locked`, and `cargo clippy --all-targets --locked -- -D warnings`.
+
+## Release
+
+Use the [astro-api release skill](.agents/skills/astro-api-release/SKILL.md) for English GitHub Release notes and the `ghcr.io/astroneer-cluster/astro-api` container. Follow the [image publication contract](docs/SPEC.md#image-publication).

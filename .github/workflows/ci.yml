@@ -1,6 +1,7 @@
 name: Rust checks
 
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:
