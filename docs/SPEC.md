@@ -169,3 +169,11 @@ After a successful router operation, retrieve fresh server status again. Require
 ## Source boundaries and verification
 
 The `domain` defines server IDs, permissions and status. The `application` selects the status destination using the authentication result. Axum, bearer authentication and internal HTTPS in `adapters` connect those layers. Tests with mock checkers verify isolation between servers, authentication failures and forwarding. Provisioning tests must cover concurrent creation, replay after an ambiguous Kubernetes response, endpoint exhaustion, resume after API restart, and lookup without a checker. Verify in an isolated cluster that the API ServiceAccount can create only the approved resources and that the router controller scales the intended StatefulSet.
+
+## Image publication
+
+Publish `ghcr.io/astroneer-cluster/astro-api` through GitHub Actions from this repository. Pull requests to main and pushes to main run Rust checks and native Linux amd64 and arm64 image builds without publishing. Run the container's `--help` entry point and check the service identity.
+
+A version tag such as `v0.1.0` on reviewed main history publishes that tag after both smoke tests and Rust checks pass. A manual build on main may publish `sha-<full commit>` for an image-only request. Verify the index digest, both platforms and their source revisions. Preserve existing version tags on retry and fail on conflicts or indeterminate registry errors. Report anonymous pull access separately.
+
+For a release, publish English GitHub Release notes after image verification. Include operator-facing changes, tagged and digest-pinned pulls, source and verification links, and remaining limitations. Resume partial releases without duplicating or overwriting published artifacts. Publication does not deploy workloads.
