@@ -6,6 +6,7 @@ Deploy the `astro-api` Pod in the `astro-router` namespace. User requests arrive
 
 | External request | Internal destination | Permission |
 | --- | --- | --- |
+| `GET /api/me` | `astro-api` caller discovery | Valid bearer credential |
 | `POST /api/servers` | `astro-api` starts a provisioning operation through the Kubernetes API | Cluster-level `servers:create` |
 | `GET /api/{server}/status` · `/players` · `/saves` | The selected `astro-checker` read API | View the server |
 | `POST /api/{server}/start` · `/stop` | The `astro-router control` server lifecycle API | Operate the server |
@@ -15,6 +16,22 @@ Deploy the `astro-api` Pod in the `astro-router` namespace. User requests arrive
 Define a public operation reference format that identifies the owning service when returning checker and lifecycle operation IDs. Preserve the user, server, and request type scope when handling or forwarding `Idempotency-Key`. Use verified identity and role information to determine permissions and ignore arbitrary user or role claims in request headers. Apply CSRF validation to requests that change state when browser cookie authentication is used.
 
 Distinguish `401` for unauthenticated requests, `403` for denied access, `404` for unregistered servers or operations, and `503` for upstream failures. Validate the target server ID, allowed HTTP method, and path. Accept upstream URLs and Compose paths only from configuration. Verify the identity and permissions of internal checker callers as well.
+
+### Authenticated caller discovery
+
+Use `GET /api/me` over the management HTTPS ingress to verify an operator-provisioned bearer credential. The gateway authenticates exactly one `Authorization` header and derives the response from the verified caller. Caller-provided identity, permission and target headers have no effect.
+
+```json
+{
+  "actor": "operator",
+  "cluster_permissions": ["servers:create"],
+  "servers": {"factory": "operate", "second": "view"}
+}
+```
+
+Return `200` with these three fields. Use `[]` when the caller lacks the create grant and `{}` when the caller has no server grants. The map includes grants preassigned to future servers. Provisioning availability, server registration and game readiness are determined by their respective routes. Caller discovery uses the gateway's local credential configuration and makes zero requests to Kubernetes, the checker or router.
+
+Missing, duplicate and invalid credentials return `401` with `WWW-Authenticate: Bearer` and `{"code":"unauthenticated"}`. Unsupported methods return `405` with `Allow: GET`. All responses carry `Cache-Control: no-store`. Each management request checks its own required grant. [OpenAPI reference](openapi.yaml)
 
 ### Lifecycle gateway
 

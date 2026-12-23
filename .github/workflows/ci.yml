@@ -2,7 +2,7 @@ name: Rust checks
 
 on:
   push:
-    branches: [main, "feat/**", "fix/**"]
+    branches: [main]
   pull_request:
     branches: [main]
 
@@ -20,3 +20,10 @@ jobs:
       - run: cargo +1.96 fmt --check
       - run: cargo +1.96 test --locked
       - run: cargo +1.96 clippy --all-targets --locked -- -D warnings
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: github.event_name == 'pull_request'
+        with:
+          name: astro-api-linux-x64
+          path: target/debug/astro-api
+          if-no-files-found: error
+          retention-days: 3
