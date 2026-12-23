@@ -18,12 +18,54 @@ servers:
   - url: https://astro-api.example.invalid
     description: Placeholder for the HTTPS ingress.
 tags:
+  - name: Authentication
+    description: Verify an API credential and read the associated grants.
   - name: Provisioning
   - name: Server reads
   - name: Lifecycle
   - name: RCON actions
   - name: Operations
 paths:
+  /api/me:
+    get:
+      tags: [Authentication]
+      summary: Get the authenticated caller and grants
+      operationId: getCaller
+      description: |
+        Verify the caller's bearer credential using the gateway's local configuration.
+        Server grants include preassignments. Query a server route for registration
+        and readiness and the provisioning route for intake availability.
+      security:
+        - OperatorBearer: []
+      responses:
+        '200':
+          description: The actor and grants associated with the credential.
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CallerGrants'
+              example:
+                actor: operator
+                cluster_permissions: ['servers:create']
+                servers: {factory: operate, second: view}
+        '401':
+          description: Missing, invalid or duplicate bearer credential.
+          headers:
+            WWW-Authenticate:
+              schema: {type: string, const: Bearer}
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                additionalProperties: false
+                properties:
+                  code: {type: string, const: unauthenticated}
   /api/servers:
     post:
       tags: [Provisioning]
@@ -408,6 +450,25 @@ components:
     LifecycleConflict:
       description: The request conflicts with the current server state. Initial provisioning must succeed before ordinary start or stop operations.
   schemas:
+    CallerGrants:
+      type: object
+      required: [actor, cluster_permissions, servers]
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+          pattern: '^[A-Za-z0-9._:@-]{1,128}$(?!\s)'
+        cluster_permissions:
+          type: array
+          maxItems: 1
+          items: {type: string, const: 'servers:create'}
+        servers:
+          type: object
+          propertyNames:
+            $ref: '#/components/schemas/ProvisionedServerId'
+          additionalProperties:
+            type: string
+            enum: [view, operate]
     LifecycleOperation:
       type: object
       required: [server_id, operation_id, action, state, reason]

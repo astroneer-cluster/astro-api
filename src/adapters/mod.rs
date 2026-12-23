@@ -174,6 +174,7 @@ pub async fn serve(config: &Path) -> Result<(), &'static str> {
             .transpose()?,
     });
     let routes = Router::new()
+        .route("/api/me", get(me).head(unsupported_method))
         .route(
             "/api/servers",
             post(create_server).fallback(action_method_not_allowed),
@@ -249,6 +250,25 @@ fn shutdown_signal() -> Result<impl Future<Output = ()>, &'static str> {
         #[cfg(not(unix))]
         let _ = signal::ctrl_c().await;
     })
+}
+
+async fn me(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let caller = app.identify(&headers)?;
+    let servers: BTreeMap<_, _> = caller
+        .permissions
+        .iter()
+        .map(|(server, permission)| (server, permission.as_str()))
+        .collect();
+    let cluster_permissions: &[&str] = if caller.can_create {
+        &["servers:create"]
+    } else {
+        &[]
+    };
+    Ok(no_store(json!({
+        "actor": caller.id,
+        "cluster_permissions": cluster_permissions,
+        "servers": servers,
+    })))
 }
 
 async fn status(

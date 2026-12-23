@@ -8,6 +8,8 @@ The API serves authenticated per-server status, player and save reads, game acti
 astro-api serve --config /etc/astro-api/config.json
 ```
 
+Use `GET /api/me` with a single `Authorization: Bearer <token>` header over the HTTPS ingress to verify the credential and see the caller's configured grants. The call works while games are stopped. The `servers` map shows grants and can include preassigned IDs. Use the per-server routes for current registration and readiness. Operators provision and rotate the tokens using the deployment configuration. [Caller discovery contract](docs/SPEC.md#authenticated-caller-discovery)
+
 ## Swagger API reference
 
 The [OpenAPI 3.1 document](docs/openapi.yaml) describes the checker management routes and marks details that remain open on planned routes. To render it locally, start Swagger Editor 5.
@@ -38,6 +40,7 @@ docker run --rm astro-api:local --help
 
 | Example request | Internal destination | Availability |
 | --- | --- | --- |
+| `GET /api/me` | Local `astro-api` caller configuration | Implemented |
 | `GET /api/{server}/status` | The selected server's `astro-checker` | Implemented |
 | `GET /api/{server}/players` · `GET /api/{server}/saves` | The selected server's `astro-checker` | Implemented |
 | `POST /api/{server}/actions` · `GET /api/{server}/operations/{id}` | The selected server's `astro-checker` game command API | Implemented for checker actions |
