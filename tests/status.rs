@@ -31,6 +31,7 @@ use tokio_rustls::{
 
 const VIEWER_TOKEN: &str = "viewer-fixture-token-00000000000000001";
 const OPERATOR_TOKEN: &str = "operator-fixture-token-00000000000001";
+const NO_GRANTS_TOKEN: &str = "no-grants-fixture-token-000000000000001";
 const OPERATION_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
 const CONFLICT_OPERATION_ID: &str = "router-550e8400-e29b-41d4-a716-446655440001";
 
@@ -85,7 +86,8 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         ],
         "callers": [
             { "id": "viewer", "token_file": write("viewer", VIEWER_TOKEN), "permissions": { "factory": "view" } },
-            { "id": "operator", "token_file": write("operator", &format!("{OPERATOR_TOKEN}\n")), "permissions": { "second": "operate" } },
+            { "id": "operator", "token_file": write("operator", &format!("{OPERATOR_TOKEN}\n")), "permissions": { "second": "operate" }, "cluster_permissions": ["servers:create"] },
+            { "id": "no-grants", "token_file": write("no-grants", NO_GRANTS_TOKEN), "permissions": {} },
         ],
     });
     let config_file = write("config.json", &config.to_string());
@@ -119,6 +121,11 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .unwrap();
     let factory_status = format!("http://{api_address}/api/factory/status");
     let second_status = format!("http://{api_address}/api/second/status");
+    assert_caller_discovery(&client, &format!("http://{api_address}/api/me")).await;
+    assert_eq!(factory.requests.load(Ordering::Relaxed), 0);
+    assert_eq!(second.requests.load(Ordering::Relaxed), 0);
+    assert_eq!(router.requests.load(Ordering::Relaxed), 0);
+
     let disabled_intake = client
         .post(format!("http://{api_address}/api/servers"))
         .bearer_auth(OPERATOR_TOKEN)
@@ -432,6 +439,63 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .await
         .unwrap();
     assert_status(response, "factory").await;
+}
+
+async fn assert_caller_discovery(client: &reqwest::Client, url: &str) {
+    for request in [
+        client.get(url).header("x-astro-actor", "operator"),
+        client.get(url).bearer_auth("invalid"),
+        client
+            .get(url)
+            .header(header::AUTHORIZATION, format!("Bearer {VIEWER_TOKEN}"))
+            .header(header::AUTHORIZATION, format!("Bearer {OPERATOR_TOKEN}")),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(json_body(response).await, json!({"code": "unauthenticated"}));
+    }
+
+    for (token, body) in [
+        (
+            VIEWER_TOKEN,
+            json!({"actor": "viewer", "cluster_permissions": [], "servers": {"factory": "view"}}),
+        ),
+        (
+            OPERATOR_TOKEN,
+            json!({"actor": "operator", "cluster_permissions": ["servers:create"], "servers": {"second": "operate"}}),
+        ),
+        (
+            NO_GRANTS_TOKEN,
+            json!({"actor": "no-grants", "cluster_permissions": [], "servers": {}}),
+        ),
+    ] {
+        let response = client
+            .get(url)
+            .bearer_auth(token)
+            .header("x-astro-actor", "another-caller")
+            .header("x-astro-permission", "operate")
+            .header("x-astro-server-id", "another-server")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(json_body(response).await, body);
+    }
+
+    for method in [reqwest::Method::HEAD, reqwest::Method::POST] {
+        let response = client
+            .request(method, url)
+            .bearer_auth(VIEWER_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()["allow"], "GET");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
 }
 
 async fn assert_status(response: reqwest::Response, id: &str) {

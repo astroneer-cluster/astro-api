@@ -1,0 +1,22 @@
+name: Rust checks
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.96 --profile minimal --component rustfmt --component clippy
+      - run: cargo +1.96 fmt --check
+      - run: cargo +1.96 test --locked
+      - run: cargo +1.96 clippy --all-targets --locked -- -D warnings
