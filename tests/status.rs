@@ -454,7 +454,10 @@ async fn assert_caller_discovery(client: &reqwest::Client, url: &str) {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(response.headers()["www-authenticate"], "Bearer");
         assert_eq!(response.headers()["cache-control"], "no-store");
-        assert_eq!(json_body(response).await, json!({"code": "unauthenticated"}));
+        assert_eq!(
+            json_body(response).await,
+            json!({"code": "unauthenticated"})
+        );
     }
 
     for (token, body) in [
