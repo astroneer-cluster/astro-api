@@ -52,3 +52,7 @@ docker run --rm astro-api:local --help
 - [PRD](docs/PRD.md)
 - [SPEC](docs/SPEC.md)
 - [Development guidelines](AGENTS.md)
+
+## Contributing and license
+
+See [Contributing](CONTRIBUTING.md) for development and review steps. This project uses the [MIT License](LICENSE).
