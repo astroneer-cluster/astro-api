@@ -40,7 +40,7 @@ impl CheckerClient {
 
     pub(super) async fn status(&self, scope: &Scope<'_>) -> Result<Status, CheckerError> {
         let status: Status = self.read(scope, "/status", MAX_RESULT_BYTES).await?;
-        if status.server_id != scope.server_id {
+        if status.server_id != scope.server_id || !status.valid_history() {
             return Err(CheckerError::Unavailable);
         }
         Ok(status)

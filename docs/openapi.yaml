@@ -665,6 +665,25 @@ components:
         server_name: {type: [string, 'null']}
         build: {type: [string, 'null']}
         average_fps: {type: [number, 'null']}
+        last_saved_at: {type: [string, 'null'], format: date-time}
+        fps_history:
+          type: object
+          required: [window_seconds, sample_count, min_fps, average_fps, recent]
+          properties:
+            window_seconds: {type: integer, enum: [3600]}
+            sample_count: {type: integer, minimum: 0, maximum: 3600}
+            min_fps: {type: [number, 'null'], minimum: 0}
+            average_fps: {type: [number, 'null'], minimum: 0}
+            recent:
+              type: array
+              maxItems: 12
+              items:
+                type: object
+                required: [timestamp, fps, online_players]
+                properties:
+                  timestamp: {type: string, format: date-time}
+                  fps: {type: number, minimum: 0}
+                  online_players: {type: integer, minimum: 1}
         access:
           anyOf:
             - $ref: '#/components/schemas/Access'
