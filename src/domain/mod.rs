@@ -63,10 +63,69 @@ pub struct Status {
     build: Option<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     average_fps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fps_history: Option<FpsHistory>,
+    #[serde(
+        default,
+        deserialize_with = "read_save_time",
+        skip_serializing_if = "Option::is_none"
+    )]
+    last_saved_at: Option<Option<DateTime<FixedOffset>>>,
     #[serde(deserialize_with = "Option::deserialize")]
     access: Option<Access>,
     #[serde(deserialize_with = "Option::deserialize")]
     world: Option<World>,
+}
+
+// Older checkers omit the field. A present null means no save has been observed.
+fn read_save_time<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<DateTime<FixedOffset>>>, D::Error> {
+    Option::deserialize(input).map(Some)
+}
+
+#[derive(Deserialize, Serialize)]
+struct FpsHistory {
+    window_seconds: u32,
+    sample_count: usize,
+    #[serde(deserialize_with = "Option::deserialize")]
+    min_fps: Option<f64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    average_fps: Option<f64>,
+    recent: Vec<FpsSample>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct FpsSample {
+    timestamp: DateTime<FixedOffset>,
+    fps: f64,
+    online_players: u64,
+}
+
+impl Status {
+    pub(crate) fn valid_history(&self) -> bool {
+        let Some(history) = &self.fps_history else {
+            return true;
+        };
+        if history.window_seconds != 3600 || history.sample_count > 3600 {
+            return false;
+        }
+        if history.sample_count == 0 {
+            return history.min_fps.is_none()
+                && history.average_fps.is_none()
+                && history.recent.is_empty();
+        }
+        let (Some(min), Some(average)) = (history.min_fps, history.average_fps) else {
+            return false;
+        };
+        min >= 0.0
+            && average >= min
+            && history.recent.len() <= history.sample_count.min(12)
+            && history
+                .recent
+                .iter()
+                .all(|sample| sample.online_players > 0 && sample.fps >= min)
+    }
 }
 
 #[derive(Deserialize, Serialize)]

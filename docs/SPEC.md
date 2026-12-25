@@ -177,3 +177,7 @@ Publish `ghcr.io/astroneer-cluster/astro-api` through GitHub Actions from this r
 A version tag such as `v0.1.0` on reviewed main history publishes that tag after both smoke tests and Rust checks pass. A manual build on main may publish `sha-<full commit>` for an image-only request. Verify the index digest, both platforms and their source revisions. Preserve existing version tags on retry and fail on conflicts or indeterminate registry errors. Report anonymous pull access separately.
 
 For a release, publish English GitHub Release notes after image verification. Include operator-facing changes, tagged and digest-pinned pulls, source and verification links, and remaining limitations. Resume partial releases without duplicating or overwriting published artifacts. Publication does not deploy workloads.
+
+## Performance observations
+
+The existing status route projects optional fps_history and last_saved_at from the authorized checker. Keep both fields absent for older checkers. The history covers 3600 seconds with at most 12 recent occupied samples. Expose only typed fields, reject invalid values and retain the existing response size limit and error behavior. See the OpenAPI schema for the wire format.
