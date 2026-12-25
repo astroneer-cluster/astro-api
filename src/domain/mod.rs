@@ -65,12 +65,23 @@ pub struct Status {
     average_fps: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fps_history: Option<FpsHistory>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_saved_at: Option<DateTime<FixedOffset>>,
+    #[serde(
+        default,
+        deserialize_with = "read_save_time",
+        skip_serializing_if = "Option::is_none"
+    )]
+    last_saved_at: Option<Option<DateTime<FixedOffset>>>,
     #[serde(deserialize_with = "Option::deserialize")]
     access: Option<Access>,
     #[serde(deserialize_with = "Option::deserialize")]
     world: Option<World>,
+}
+
+// Older checkers omit the field. A present null means no save has been observed.
+fn read_save_time<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<DateTime<FixedOffset>>>, D::Error> {
+    Option::deserialize(input).map(Some)
 }
 
 #[derive(Deserialize, Serialize)]

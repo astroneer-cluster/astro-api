@@ -215,6 +215,18 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
     let body = json_body(response).await;
     assert_eq!(body["fps_history"], history());
     assert_eq!(body["last_saved_at"], "2026-12-25T11:00:00Z");
+    second.reply.send(Reply::NoSave).unwrap();
+    let response = client
+        .get(&second_status)
+        .bearer_auth(OPERATOR_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(response).await.get("last_saved_at"),
+        Some(&Value::Null)
+    );
     second.reply.send(Reply::Status).unwrap();
 
     let factory_api = format!("http://{api_address}/api/factory");
@@ -562,6 +574,7 @@ struct MockChecker {
 enum Reply {
     Status,
     History,
+    NoSave,
     IdleHistory,
     WrongServer,
     MissingLocalTimestamp,
@@ -741,6 +754,7 @@ async fn mock_response(id: &str, reply: Reply) -> axum::response::Response {
             status["fps_history"]["recent"][0]["internal_only"] = json!("discard");
             status["last_saved_at"] = json!("2026-12-25T11:00:00Z");
         }
+        Reply::NoSave => status["last_saved_at"] = Value::Null,
         Reply::IdleHistory => {
             status["fps_history"] = history();
             status["fps_history"]["recent"][0]["online_players"] = json!(0);
