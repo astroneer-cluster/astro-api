@@ -45,7 +45,7 @@ For assignments from the orchestrator involving authentication, authorization, o
 - Use the DDD terms caller, server ID, permission, and operation request. Follow Clean Architecture by keeping authorization decisions and route selection independent of Axum handlers and external authentication servers.
 - Use design patterns suited to the problem. For example, encapsulate HTTP calls to the checker and router in adapters, and use the Strategy pattern when policy implementations need to be interchangeable. Choose patterns that clarify responsibilities and test boundaries.
 - Apply Clean Code to make registered servers and allowed API paths clear in the source. Forward requests only to configured upstreams and exclude user-supplied URLs.
-- Integrate with the existing user authentication system and keep sessions and tokens out of output and logs. Use separate permissions for router control and checker management.
+- Keep bearer tokens out of output and logs. Use separate permissions for router control and checker management.
 - Run `cargo fmt --check`, `cargo test --locked`, and `cargo clippy --all-targets --locked -- -D warnings`.
 
 ## Release

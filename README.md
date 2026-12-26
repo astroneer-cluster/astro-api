@@ -9,9 +9,9 @@
 [![License](https://img.shields.io/github/license/astroneer-cluster/astro-api)](https://github.com/astroneer-cluster/astro-api/blob/main/LICENSE)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/smallmiro)
 
-A Rust API for managing Astroneer dedicated servers from one place. It is designed to authenticate administrative requests, check per-server permissions, and forward game status and commands to `astro-checker` and server start and stop requests to `astro-router`.
+A Rust API for managing Astroneer dedicated servers from one place. It authenticates administrative requests, checks per-server permissions, and forwards game status and commands to `astro-checker` and server start and stop requests to `astro-router`. It can also provision new servers when that option is enabled.
 
-The API serves authenticated per-server status, player and save reads, game actions, and start and stop requests. Run it on a private listener behind the HTTPS ingress. Configure the registry, checker mTLS identity and token files as described in the [SPEC](docs/SPEC.md#initial-status-service). To enable lifecycle requests, add the [router control endpoint and its dedicated credentials](docs/SPEC.md#lifecycle-gateway).
+The API serves authenticated per-server status, player and save reads, game actions, and start and stop requests. Run it on a private listener behind the HTTPS ingress. Configure the registry, checker mTLS identity and token files as described in the [SPEC](docs/SPEC.md#configuration-and-status). To enable lifecycle requests, add the [router control endpoint and its dedicated credentials](docs/SPEC.md#lifecycle-gateway).
 
 ```sh
 astro-api serve --config /etc/astro-api/config.json
@@ -21,7 +21,7 @@ Use `GET /api/me` with a single `Authorization: Bearer <token>` header over the 
 
 ## Swagger API reference
 
-The [OpenAPI 3.1 document](docs/openapi.yaml) describes the checker management routes and marks details that remain open on planned routes. To render it locally, start Swagger Editor 5.
+The [OpenAPI 3.1 document](docs/openapi.yaml) describes every management route. To render it locally, start Swagger Editor 5.
 
 ```sh
 docker run --rm -p 127.0.0.1:8080:80 docker.swagger.io/swaggerapi/swagger-editor:next-v5
@@ -52,9 +52,10 @@ docker run --rm astro-api:local --help
 | `GET /api/me` | Local `astro-api` caller configuration | Implemented |
 | `GET /api/{server}/status` | The selected server's `astro-checker` | Implemented |
 | `GET /api/{server}/players` · `GET /api/{server}/saves` | The selected server's `astro-checker` | Implemented |
-| `POST /api/{server}/actions` · `GET /api/{server}/operations/{id}` | The selected server's `astro-checker` game command API | Implemented for checker actions |
+| `POST /api/{server}/actions` | The selected server's `astro-checker` game command API | Implemented |
+| `GET /api/{server}/operations/{id}` | The checker, the router or the registration, selected by the prefix of the ID | Implemented |
 | `POST /api/{server}/start` · `POST /api/{server}/stop` | The `astro-router` server control API | Implemented when router control is configured |
-| `POST /api/servers` · `GET /api/{server}/operations/{id}` | Namespaced `AstroneerServer` registration | Optional intake, disabled in shipped deployments |
+| `POST /api/servers` | `AstroneerServer` registration and the provisioning worker | Implemented. Optional and off in shipped deployments |
 
 ## Development documentation
 

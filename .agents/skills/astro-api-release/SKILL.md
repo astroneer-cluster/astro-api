@@ -15,7 +15,7 @@ Use `astroneer-cluster/astro-api` for GitHub commands and `ghcr.io/astroneer-clu
 
 Check the working tree and origin, preserve local changes, and fetch main and tags. Select the reviewed `origin/main` commit and verify the Rust and native image checks for that SHA. For a resumed release, verify the previously selected commit is in main history and use its matching tag, even if main has advanced.
 
-Honor an explicit version. Otherwise check for a release or partial release of the selected commit. For a new version, start with the `v`-prefixed version in [Cargo.toml](../../../Cargo.toml) if it exceeds existing releases. The first release uses `v0.1.0`. If main has advanced beyond a release of that version, choose the next SemVer using the operator-facing changes and existing repository versioning.
+Honor an explicit version. Otherwise check for a release or partial release of the selected commit. For a new version, start with the `v`-prefixed version in [Cargo.toml](../../../Cargo.toml) if it exceeds existing releases. If main has advanced beyond a release of that version, choose the next SemVer using the operator-facing changes and existing repository versioning.
 
 Check the remote tag, GitHub Release and package state. Compare the peeled commit of an annotated tag, the source revision of both platform images and any published release. Preserve any existing artifact. A permission or network error leaves its existence unresolved. Use the workflow's authenticated GHCR check when anonymous inspection cannot determine package state.
 

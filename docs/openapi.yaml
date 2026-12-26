@@ -1,14 +1,12 @@
 openapi: 3.1.0
 info:
   title: Astro API
-  version: 0.1.0-draft
+  version: 0.2.0
   description: |
     Checker and lifecycle routes accept operator-provisioned bearer credentials.
     They select an upstream from the registered server ID and configured destination.
     Caller identity and grants come from the verified credential. Durable server
-    provisioning intake and Playit v2 reconciliation use optional deployment configuration.
-    If a future browser session uses cookies, state-changing
-    requests require CSRF validation.
+    provisioning for Playit v2 and Direct v1 uses optional deployment configuration.
 
     When handled or forwarded, `Idempotency-Key` is scoped to the authenticated
     caller, server, and request type. A new asynchronous operation returns `202`
@@ -80,7 +78,7 @@ paths:
         Retrying with the same caller, server ID, key, and request returns the
         recorded operation. If acceptance is uncertain, retry with the original
         key and payload. The idempotency record lasts as long as the registration.
-        When new registrations are paused, matching replays remain available.
+        When new registrations are paused, a new request returns `503`. Matching replays remain available.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -129,7 +127,7 @@ paths:
         '409':
           description: The server ID belongs to another request or an existing registration.
         '503':
-          description: The API could not confirm durable acceptance. Retry with the original key and payload.
+          description: New registrations are paused, or the API could not confirm durable acceptance. Retry with the original key and payload.
   /api/{server}/status:
     parameters:
       - $ref: '#/components/parameters/Server'
@@ -301,8 +299,8 @@ paths:
         A dynamic server must have completed provisioning successfully.
         An identical replay with the same actor, server, and key retrieves the
         existing operation. Use the returned Location to poll it. The
-        shutdown_server action asks the game process to exit. The planned stop
-        route controls the workload through router control.
+        shutdown_server action asks the game process to exit. Use
+        `POST /api/{server}/stop` to stop the workload through router control.
       security:
         - OperatorBearer: []
       parameters:
@@ -438,15 +436,11 @@ components:
     ReadForbidden:
       description: The caller lacks the required read permission.
     WriteForbidden:
-      description: The caller lacks the required permission or required CSRF validation failed.
+      description: The caller lacks the required permission.
     ServerNotFound:
       description: The requested server is not registered.
     UpstreamUnavailable:
       description: The service is temporarily unable to fulfill the request.
-    OperationAccepted:
-      description: |
-        A new operation was accepted. The reference identifies its server and
-        owning service. The response fields and reference encoding are open.
     LifecycleConflict:
       description: The request conflicts with the current server state. Initial provisioning must succeed before ordinary start or stop operations.
   schemas:
@@ -652,7 +646,21 @@ components:
       properties:
         code:
           type: string
-          enum: [unauthenticated, forbidden, not_found, upstream_unavailable]
+          enum:
+            - unauthenticated
+            - forbidden
+            - not_found
+            - method_not_allowed
+            - invalid_idempotency_key
+            - invalid_action
+            - action_too_large
+            - idempotency_conflict
+            - invalid_lifecycle_request
+            - lifecycle_conflict
+            - invalid_create_request
+            - server_already_registered
+            - provisioning_incomplete
+            - upstream_unavailable
     Status:
       type: object
       required: [server_id, local, external, server_name, build, average_fps, access, world]
@@ -739,7 +747,7 @@ components:
           $ref: '#/components/schemas/ProvisionedServerId'
     ProvisioningOperation:
       type: object
-      required: [server_id, operation_id, state, external_join]
+      required: [server_id, operation_id, state, stage, external_join]
       properties:
         server_id:
           $ref: '#/components/schemas/ProvisionedServerId'
@@ -751,7 +759,7 @@ components:
           type: string
           enum: [pending, running, succeeded, failed]
         stage:
-          description: Current reconciliation stage when available.
+          description: Current reconciliation stage. It starts as `reserve_endpoint`.
           type: string
           enum: [reserve_endpoint, prepare_resources, install_route, start_server]
         endpoint:
@@ -796,6 +804,7 @@ components:
         server_id: factory
         operation_id: api-550e8400-e29b-41d4-a716-446655440000
         state: pending
+        stage: reserve_endpoint
         external_join: unverified
     SuccessfulProvisioningOperation:
       summary: Game ready with an installed Playit route
@@ -803,6 +812,7 @@ components:
         server_id: factory
         operation_id: api-550e8400-e29b-41d4-a716-446655440000
         state: succeeded
+        stage: start_server
         endpoint:
           ipv4: 192.0.2.17
           port: 35769

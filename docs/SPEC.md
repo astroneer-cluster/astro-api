@@ -13,9 +13,9 @@ Deploy the `astro-api` Pod in the `astro-router` namespace. User requests arrive
 | `POST /api/{server}/actions` | The selected `astro-checker` game command API | Operate the server |
 | `GET /api/{server}/operations/{id}` | Operation lookup in `astro-api`, the router controller, or the checker | Verify operation scope and apply the owner's read permission |
 
-Define a public operation reference format that identifies the owning service when returning checker and lifecycle operation IDs. Preserve the user, server, and request type scope when handling or forwarding `Idempotency-Key`. Use verified identity and role information to determine permissions and ignore arbitrary user or role claims in request headers. Apply CSRF validation to requests that change state when browser cookie authentication is used.
+The public operation ID is an owner prefix and a canonical lowercase UUID. The prefix is `checker-`, `router-` or `api-`. Preserve the user, server, and request type scope when handling or forwarding `Idempotency-Key`. Use verified identity and role information to determine permissions and ignore arbitrary user or role claims in request headers. The API accepts bearer credentials only. Add CSRF validation before introducing cookie sessions.
 
-Distinguish `401` for unauthenticated requests, `403` for denied access, `404` for unregistered servers or operations, and `503` for upstream failures. Validate the target server ID, allowed HTTP method, and path. Accept upstream URLs and Compose paths only from configuration. Verify the identity and permissions of internal checker callers as well.
+Distinguish `401` for unauthenticated requests, `403` for denied access, `404` for unregistered servers or operations, and `503` for upstream failures. Start and stop on a dynamically provisioned server return `404` when the caller has no grant for it. Validate the target server ID, allowed HTTP method, and path. Accept upstream URLs and Compose paths only from configuration. Verify the identity and permissions of internal checker callers as well.
 
 ### Authenticated caller discovery
 
@@ -43,17 +43,19 @@ Verify that a successful router response has the expected server, action and can
 
 A dynamic lifecycle operation that fails because a bound claim no longer matches its recorded ownership has the stable reason `resource_conflict`. Operation lookup returns the recorded failed operation with `200`.
 
-### Initial status service
+### Configuration and status
 
-Start `astro-api serve --config /etc/astro-api/config.json` on the private listener behind the HTTPS ingress. The initial public route is `GET /api/{server}/status`. Use the lowercase DNS-label server ID rules below, including the reserved name `servers`.
+Start `astro-api serve --config /etc/astro-api/config.json` on the private listener behind the HTTPS ingress. Use the lowercase DNS-label server ID rules below, including the reserved name `servers`.
 
 The deployment provides a private `listen` address such as `0.0.0.0:8080`, `checker_tls` with `ca_file`, `cert_file`, and `key_file`, a `servers` list of `{ "id": "factory", "checker_url": "https://factory-checker.astro-servers.svc:8444" }`, and a `callers` list of `{ "id": "operator", "token_file": "/etc/astro-api/tokens/operator", "permissions": { "factory": "operate" } }`. Use HTTPS origins for `checker_url` and absolute paths for the mounted TLS and credential files. Use unique server IDs, caller IDs and credentials. `view` permits status queries and `operate` includes `view`. An omitted server grant denies access.
 
-Authenticate a single `Authorization: Bearer <token>` header. The operator provisions each token with at least 256 bits of randomness and mounts it into the Pod using a Secret. Token files contain 32 to 256 ASCII bearer-token characters with an optional final newline. Never accept caller or permission headers from the public request. Load and validate configuration and credentials at startup. Roll the Pod to apply credential or grant changes. The initial service accepts bearer credentials only.
+Authenticate a single `Authorization: Bearer <token>` header. The operator provisions each token with at least 256 bits of randomness and mounts it into the Pod using a Secret. Token files contain 32 to 256 ASCII bearer-token characters with an optional final newline. Never accept caller or permission headers from the public request. Load and validate configuration and credentials at startup. Roll the Pod to apply credential or grant changes.
 
 Send an mTLS request to `/status` on the registered checker's management listener. Verify its TLS certificate using the configured checker CA and present the API's dedicated client certificate. Send the verified caller ID as `X-Astro-Actor`, the registered grant as `X-Astro-Permission`, and the server ID as `X-Astro-Server-Id`. A caller ID has 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `@`, and `-`. Construct the request from configuration and authorization context. Use a three-second deadline and a 64 KiB body limit. Disable redirects and proxy discovery.
 
 Use the checker's `Status` JSON schema in the [OpenAPI reference](openapi.yaml), including the local observation, world, and separate external connectivity state. Validate the response and its server ID. Preserve the documented fields and omit unrecognized fields. An invalid, oversized or unavailable upstream response returns a generic `503`. Authenticate before checking registration and grants. Return `401` with a bearer challenge for a missing or invalid credential, `404` for an unknown server and `403` for a known server with no grant. Status and error responses use `Cache-Control: no-store`.
+
+Pass through `fps_history` and `last_saved_at` of the checker. Both are absent with checker v0.1.0. The history covers 3600 seconds with at most 12 recent occupied samples. Expose only typed fields. An invalid history returns `503`.
 
 ### Checker reads and game actions
 
@@ -63,11 +65,11 @@ Route `GET /api/{server}/players` and `GET /api/{server}/saves` to the correspon
 
 Require the `operate` grant and exactly one `Idempotency-Key` header of 1 to 128 visible ASCII characters without spaces on `POST /api/{server}/actions`. For a dynamic server, verify successful provisioning before forwarding any action. Return `409 provisioning_incomplete` while provisioning is pending, running or failed. The gate follows the per-server permission check and applies only to action submissions. Accept only the JSON action schemas from the OpenAPI reference and enforce a 4096-byte request limit. Reject invalid input with `400` and oversized input with `413`. Send only the typed action and the verified actor, grant, server ID and idempotency key. The checker validates game arguments and persists execution. Map its known idempotency conflict to `409` and unavailable results to `503` without relaying internal errors. Return `202` for accepted work and `200` for an identical replay as reported by the checker.
 
-Construct the public operation ID as `checker-<uuid>` using the checker's canonical lowercase hyphenated UUID. Include `server_id`, `operation_id` and `state` in the acceptance and replay body. Set a relative `Location` to `/api/{server}/operations/{id}`. For lookup, resolve a single owner from the public ID and pass the bare UUID to the registered checker's `/operations/{id}`. Require current view on the server and the original submitting actor. Return `404` for an invalid, absent, foreign or unauthorized reference. Reserve `router-<uuid>` and `api-<uuid>` for their owner routes as those features are implemented. Verify the returned UUID equals the requested UUID. Lookup adds `action`, `updated_at` and a nullable reason code. Filter internal or unrecognized reason values. These responses and errors use `Cache-Control: no-store`.
+Construct the public operation ID as `checker-<uuid>` using the checker's canonical lowercase hyphenated UUID. Include `server_id`, `operation_id` and `state` in the acceptance and replay body. Set a relative `Location` to `/api/{server}/operations/{id}`. For lookup, resolve a single owner from the public ID and pass the bare UUID to the registered checker's `/operations/{id}`. Require current view on the server and the original submitting actor. Return `404` for an invalid, absent, foreign or unauthorized reference. `router-<uuid>` identifies a lifecycle operation and `api-<uuid>` a provisioning operation. Verify the returned UUID equals the requested UUID. Lookup adds `action`, `updated_at` and a nullable reason code. Filter internal or unrecognized reason values. These responses and errors use `Cache-Control: no-store`.
 
 ## Dynamic server provisioning
 
-The K3s provisioning API accepts a JSON object containing only `server_id`. Use a lowercase DNS label of 1–40 characters that starts with a letter and ends with an alphanumeric character. Allow hyphens internally. The ID is immutable, cluster-unique across existing and dynamically provisioned servers, and excludes the reserved name `servers`. Require an `Idempotency-Key` of 1–128 visible ASCII characters with no spaces on every create request. Require CSRF validation when the caller authenticates with a browser session cookie.
+The K3s provisioning API accepts a JSON object containing only `server_id`. Use a lowercase DNS label of 1–40 characters that starts with a letter and ends with an alphanumeric character. Allow hyphens internally. The ID is immutable, cluster-unique across existing and dynamically provisioned servers, and excludes the reserved name `servers`. Require an `Idempotency-Key` of 1–128 visible ASCII characters with no spaces on every create request.
 
 ```http
 POST /api/servers
@@ -81,9 +83,9 @@ Create the namespaced `AstroneerServer` record in `astro-servers` before returni
 
 ### Durable intake integration
 
-Enable the intake through an optional `provisioning` configuration object with the approved `template_revision`. Assign the `servers:create` capability through the caller's `cluster_permissions` list. Use the Kubernetes API's projected CA and rotating ServiceAccount token. Keep provisioning disabled in the shipped overlays until the protected reconciliation and cluster verification are ready.
+Enable the intake through an optional `provisioning` configuration object with the approved `template_revision`. Assign the `servers:create` capability through the caller's `cluster_permissions` list. Use the Kubernetes API's projected CA and rotating ServiceAccount token. The shipped provisioning overlays set `allow_new_registrations`, `reserve_endpoints` and `reconcile_servers` to false. The other profiles omit `provisioning`. Keep it off until the checks in [cluster #8](https://github.com/astroneer-cluster/astroneeer-cluster/issues/8) pass.
 
-`provisioning.allow_new_registrations` defaults to true when this configuration object is present. Set it to false to pause new registrations. The API can still replay an existing request without writes and report its operation through the existing lookup route.
+`provisioning.allow_new_registrations` defaults to true when this configuration object is present. Set it to false to pause new registrations. A new request then returns `503`. The API can still replay an existing request without writes and report its operation through the existing lookup route.
 
 Use the [AstroneerServer v1alpha1 contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#astroneerserver-v1alpha1). Read or create only namespaced registrations. Verify the returned namespace, name, registration UID, immutable request fields and operation ID before returning a success response. Project a newly accepted record with no status as pending at `reserve_endpoint`. A retry reuses the stored template revision and original reference even after deployment changes. A read endpoint resolves the named registration independently of the checker or router. It grants access only to the creator with current create permission or a caller holding view on the target server. A preassigned grant to a valid server ID never creates a registration or upstream.
 
@@ -94,13 +96,13 @@ The intake fixture must exercise an unknown or legacy server ID, malformed reque
 | `202 Accepted` | A new operation was recorded or a matching operation is still active. |
 | `200 OK` | A matching operation has reached `succeeded` or `failed`. |
 | `400 Bad Request` | Malformed JSON, unknown fields, an invalid server ID, or a missing or invalid idempotency key. |
-| `401 Unauthorized` · `403 Forbidden` | Authentication, create permission, or required CSRF validation failed. |
+| `401 Unauthorized` · `403 Forbidden` | Authentication or the check of the create permission failed. |
 | `409 Conflict` | The server ID already belongs to another request or an existing registration. |
 | `503 Service Unavailable` | A transient error prevented the API from confirming durable acceptance. Retry with the original key and payload. |
 
 The `202` and `200` create responses return the operation and use `Location: /api/{server}/operations/{id}`. For an `api-<UUID>` ID, authorize the lookup using the original creator's current `servers:create` permission or the caller's per-server view permission. Resolve the operation using both the server ID and operation ID. An operation belonging to a different server returns `404`. The authorized lookup returns `200` and the current operation even before the game Pod or checker Service exists.
 
-Include `server_id`, `operation_id`, `state`, and the current `stage` when available. Report `pending` when the request is durably accepted, `running` during reconciliation, and `succeeded` or `failed` when the operation ends. Include `endpoint` once reserved, with `ipv4` and a numeric UDP `port` between 1 and 65535. Version 1 assignments retain port 8777. Include `error.code` on failure and omit credentials and raw Kubernetes errors. Report external game join verification in `external_join`, which starts as `unverified`.
+Include `server_id`, `operation_id`, `state` and `stage`. Report `pending` when the request is durably accepted, `running` during reconciliation, and `succeeded` or `failed` when the operation ends. Include `endpoint` once reserved, with `ipv4` and a numeric UDP `port` between 1 and 65535. Version 1 assignments retain port 8777. Include `error.code` on failure and omit credentials and raw Kubernetes errors. Report external game join verification in `external_join`, which starts as `unverified`.
 
 ```http
 HTTP/1.1 202 Accepted
@@ -111,6 +113,7 @@ Location: /api/factory/operations/api-550e8400-e29b-41d4-a716-446655440000
   "server_id": "factory",
   "operation_id": "api-550e8400-e29b-41d4-a716-446655440000",
   "state": "pending",
+  "stage": "reserve_endpoint",
   "external_join": "unverified"
 }
 ```
@@ -138,16 +141,15 @@ The reconciliation worker calls the reservation component with its scoped Servic
 
 Run reconciliation outside the HTTP request. Persist progress in the server record and use stable resource names and ownership checks so API replicas can resume an interrupted operation safely. A bounded terminal failure preserves the registration, endpoint reservation, and any created volumes and resources for operator diagnosis. Public start or stop requests return `409` while provisioning is active. A failed provisioning operation requires operator recovery before the server enters normal lifecycle management. Deletion, slot release, and public provisioning retry are outside this contract.
 
-Bind the `astro-api` ServiceAccount in `astro-router` to a namespaced Role in `astro-servers`. Limit workload creation to the approved template through admission policy. Use cluster-managed configuration for images, ServiceAccounts, volumes, ports, namespaces, and Secret references. Do not expose those settings in the public request. The router controller owns changes to `statefulsets/scale` after initial resource creation. [Integrated provisioning contract](../../astroneeer-cluster/docs/SPEC.md#dynamic-server-provisioning)
+Bind the `astro-api` ServiceAccount in `astro-router` to a namespaced Role in `astro-servers`. Limit workload creation to the approved template through admission policy. Use cluster-managed configuration for images, ServiceAccounts, volumes, ports, namespaces, and Secret references. Do not expose those settings in the public request. The router controller owns changes to `statefulsets/scale` after initial resource creation. [Integrated provisioning contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#dynamic-server-provisioning)
 
 #### Reservation worker
 
-The optional provisioning field `reserve_endpoints` starts a reservation-only background worker. It defaults to false and remains off in deployed overlays until the approved resource templates, admission policies and router providers are available. When enabled, its ServiceAccount needs namespaced registration list and status patch permissions as well as the named reservations ConfigMap permissions. HTTP acceptance and lookup use the existing durable intake and do not perform worker actions.
+The optional provisioning field `reserve_endpoints` starts the background worker. It defaults to false. Without `reconcile_servers`, the worker only reserves endpoints. When enabled, its ServiceAccount needs namespaced registration list and status patch permissions as well as the named reservations ConfigMap permissions. HTTP acceptance and lookup use the existing durable intake and do not perform worker actions.
 
 The worker polls paginated namespaced registrations. It processes a current, nondeleting registration only when its validated identity includes a UID and resource version. Before any slot reservation for a registration with no status, the worker conditionally records running at reserve_endpoint with a deadline fifteen minutes from the first recorded observation. Competing replicas reread the stored deadline on conflict. Each reservation attempt is bounded by the remaining deadline and a three-second retry window. A transient or ambiguous result is retried from a fresh read, using the same registration UID. The worker never changes a slot that belongs to another registration.
 
-On confirmed reservation the worker conditionally publishes the matching public endpoint and route revision at prepare_resources. It keeps resourcesPrepared false and externalJoin unverified. It reports resource_conflict or no_ingress_slot when those outcomes are confirmed. After expiry, it reads the inventory without allocating and records provisioning_timeout with any matching durable endpoint and revision. An unavailable confirmation leaves status unchanged so the worker can check again. A terminal reservation timeout without an endpoint or revision stays eligible for a read-only check. That check can attach a later confirmed assignment for the same UID while preserving the failure, deadline and stage. An absent assignment causes no status update. It uses JSON Patch test operations for the registration UID and current resourceVersion before replacing the status through its subresource. Failed or ambiguous status updates are followed by a fresh list observation. The background task exits when the API shuts down. This increment processes reserve_endpoint only and grants no workload, route, or startup authority.
-
+On confirmed reservation the worker conditionally publishes the matching public endpoint and route revision at prepare_resources. It keeps resourcesPrepared false and externalJoin unverified. It reports resource_conflict or no_ingress_slot when those outcomes are confirmed. After expiry, it reads the inventory without allocating and records provisioning_timeout with any matching durable endpoint and revision. An unavailable confirmation leaves status unchanged so the worker can check again. A terminal reservation timeout without an endpoint or revision stays eligible for a read-only check. That check can attach a later confirmed assignment for the same UID while preserving the failure, deadline and stage. An absent assignment causes no status update. It uses JSON Patch test operations for the registration UID and current resourceVersion before replacing the status through its subresource. Failed or ambiguous status updates are followed by a fresh list observation. The background task exits when the API shuts down. With `reconcile_servers`, the same worker continues with the later stages.
 
 Keep registration deletion outside the worker's permissions. Before enabling the worker, enforce an operator deletion fence. Quiesce reservation and provisioning writers before an operator deletes or retires a registration. A slot for a deleted UID remains owned until the separate orphan recovery or drain procedure verifies its route and workload state. A new object with the same name cannot claim that slot or receive the stale registration's status.
 
@@ -165,10 +167,9 @@ Before submitting first start, recheck the installed route and issued certificat
 
 After a successful router operation, retrieve fresh server status again. Require `observed_state=ready`, the current Pod and claim UIDs, checker `checked_at` later than `game_started_at`, and the same installed route and registration. Only then write `succeeded/start_server`, preserving the original operation, revision and deadline. Public operation lookup retains its existing shape and `external_join=unverified`. Status or completion write ambiguity is resolved by rereading the registration and continuing with its persisted stage and operation ID.
 
-
 ## Source boundaries and verification
 
-The `domain` defines server IDs, permissions and status. The `application` selects the status destination using the authentication result. Axum, bearer authentication and internal HTTPS in `adapters` connect those layers. Tests with mock checkers verify isolation between servers, authentication failures and forwarding. Provisioning tests must cover concurrent creation, replay after an ambiguous Kubernetes response, endpoint exhaustion, resume after API restart, and lookup without a checker. Verify in an isolated cluster that the API ServiceAccount can create only the approved resources and that the router controller scales the intended StatefulSet.
+The `domain` defines server IDs, permissions, operations, reservations and status. The `application` selects the destination and runs provisioning intake, reservation and reconciliation. The `adapters` hold Axum, bearer authentication, internal HTTPS and the Kubernetes client. Tests with mock checkers verify isolation between servers, authentication failures and forwarding. Provisioning tests must cover concurrent creation, replay after an ambiguous Kubernetes response, endpoint exhaustion, resume after API restart, and lookup without a checker. Verify in an isolated cluster that the API ServiceAccount can create only the approved resources and that the router controller scales the intended StatefulSet.
 
 ## Image publication
 
@@ -177,7 +178,3 @@ Publish `ghcr.io/astroneer-cluster/astro-api` through GitHub Actions from this r
 A version tag such as `v0.1.0` on reviewed main history publishes that tag after both smoke tests and Rust checks pass. A manual build on main may publish `sha-<full commit>` for an image-only request. Verify the index digest, both platforms and their source revisions. Preserve existing version tags on retry and fail on conflicts or indeterminate registry errors. Report anonymous pull access separately.
 
 For a release, publish English GitHub Release notes after image verification. Include operator-facing changes, tagged and digest-pinned pulls, source and verification links, and remaining limitations. Resume partial releases without duplicating or overwriting published artifacts. Publication does not deploy workloads.
-
-## Performance observations
-
-The existing status route projects optional fps_history and last_saved_at from the authorized checker. Keep both fields absent for older checkers. The history covers 3600 seconds with at most 12 recent occupied samples. Expose only typed fields, reject invalid values and retain the existing response size limit and error behavior. See the OpenAPI schema for the wire format.
