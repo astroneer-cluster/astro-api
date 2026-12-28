@@ -55,6 +55,7 @@ docker run --rm astro-api:local --help
 | `POST /api/{server}/actions` | The selected server's `astro-checker` game command API | Implemented |
 | `GET /api/{server}/operations/{id}` | The checker, the router or the registration, selected by the prefix of the ID | Implemented |
 | `POST /api/{server}/start` · `POST /api/{server}/stop` | The `astro-router` server control API | Implemented when router control is configured |
+| `GET /api/{server}/ip-acl` · `POST /api/{server}/ip-acl/entries` · `DELETE /api/{server}/ip-acl/entries/{entry_id}` · `PUT /api/{server}/ip-acl/mode` | [Static UDP source policy](docs/SPEC.md#static-udp-source-policy) in router control | Requires `operate` and compatible router control. Legacy and rewritten paths report unsupported. |
 | `POST /api/servers` | `AstroneerServer` registration and the provisioning worker | Implemented. Optional and off in shipped deployments |
 
 ## Development documentation

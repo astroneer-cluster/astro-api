@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
+pub mod acl;
 pub mod lifecycle;
 pub mod management;
 pub mod provisioning;
