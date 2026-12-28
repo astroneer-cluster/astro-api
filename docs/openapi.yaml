@@ -8,10 +8,11 @@ info:
     Caller identity and grants come from the verified credential. Durable server
     provisioning for Playit v2 and Direct v1 uses optional deployment configuration.
 
-    When handled or forwarded, `Idempotency-Key` is scoped to the authenticated
-    caller, server, and request type. A new asynchronous operation returns `202`
-    with a reference the caller can use to look it up. A matching retry returns
-    the existing operation.
+    Lifecycle, game actions and provisioning use operation references. Their
+    idempotency keys are scoped to the authenticated caller, server and request
+    type. A matching retry returns the existing operation.
+    Static UDP access policies use a binding and desired revision. Poll the
+    policy itself to check whether the relay has applied a change.
 servers:
   - url: https://astro-api.example.invalid
     description: Placeholder for the HTTPS ingress.
@@ -23,6 +24,8 @@ tags:
   - name: Lifecycle
   - name: RCON actions
   - name: Operations
+  - name: IP access
+    description: Manage IPv4 sources for one registered static game listener.
 paths:
   /api/me:
     get:
@@ -341,6 +344,285 @@ paths:
           description: The action is larger than 4096 bytes.
         '503':
           $ref: '#/components/responses/UpstreamUnavailable'
+  /api/{server}/ip-acl:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+    get:
+      tags: [IP access]
+      summary: Read the desired source policy and relay acknowledgement
+      operationId: getIpAcl
+      description: |
+        Requires operate on the selected static server even when the game is
+        stopped. The list includes expired entries. A rewritten or legacy path
+        returns unsupported. Use the binding and desired revision from a
+        supported result to construct If-Match for the next edit.
+      security:
+        - OperatorBearer: []
+      responses:
+        '200':
+          description: Current view. Only applied confirms relay acknowledgement.
+          headers: &aclHeaders
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IpAcl'}
+              examples:
+                applied:
+                  value:
+                    server_id: factory
+                    binding_id: 11111111-1111-4111-8111-111111111111
+                    listener_port: 8777
+                    mode: allowlist
+                    entries:
+                      - entry_id: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+                        cidr: 203.0.113.7/32
+                        expires_at: null
+                    desired_revision: 7
+                    applied_revision: 7
+                    status: applied
+                unsupported:
+                  value:
+                    server_id: second
+                    binding_id: null
+                    listener_port: 8778
+                    mode: null
+                    entries: []
+                    desired_revision: null
+                    applied_revision: null
+                    status: unsupported
+        '400':
+          description: Invalid request, including a body, query or delegation override.
+          headers: *aclHeaders
+          content: &aclError
+            application/json:
+              schema: {$ref: '#/components/schemas/IpAclError'}
+        '401': &aclUnauthenticated
+          description: Missing, invalid or duplicate credential.
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+            WWW-Authenticate:
+              schema: {type: string, const: Bearer}
+          content: *aclError
+        '403': &aclForbidden
+          description: The caller lacks operate on this server.
+          headers: *aclHeaders
+          content: *aclError
+        '404': &aclNotFound
+          description: Unknown static server or missing entry.
+          headers: *aclHeaders
+          content: *aclError
+        '405': &aclMethod
+          description: Unsupported method. Allow gives the required method.
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+            Allow:
+              schema: {type: string, enum: [GET, POST, DELETE, PUT]}
+          content: *aclError
+        '413': &aclTooLarge
+          description: Body exceeds 4096 bytes.
+          headers: *aclHeaders
+          content: *aclError
+        '503': &aclUnavailable
+          description: Router control is unavailable or its reply could not be verified.
+          headers: *aclHeaders
+          content: *aclError
+  /api/{server}/ip-acl/entries:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+    post:
+      tags: [IP access]
+      summary: Add an IPv4 address or network
+      operationId: addIpAclEntry
+      description: |
+        Requires operate on this static server. A bare address means /32.
+        Host bits are masked. Distinct networks may overlap. Expired entries
+        still count toward the 256-entry limit. Use GET to check application.
+      security: &aclSecurity
+        - OperatorBearer: []
+      parameters: &aclMutationHeaders
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IpAclIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/IpAclAdd'}
+            examples:
+              host:
+                value: {cidr: 203.0.113.7}
+              expiringNetwork:
+                value: {cidr: 198.51.100.11/29, expires_at: '2030-01-02T00:00:00Z'}
+      responses:
+        '200':
+          description: The desired revision is applied.
+          headers: *aclHeaders
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IpAcl'}
+        '202':
+          description: The change is durable. Application is pending or failed. Poll GET on the policy.
+          headers: *aclHeaders
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IpAcl'}
+              example:
+                server_id: factory
+                binding_id: 11111111-1111-4111-8111-111111111111
+                listener_port: 8777
+                mode: allowlist
+                entries:
+                  - entry_id: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+                    cidr: 203.0.113.7/32
+                    expires_at: null
+                desired_revision: 7
+                applied_revision: null
+                status: pending
+        '400':
+          description: Invalid input or precondition (invalid_acl_request) or missing or invalid key (invalid_idempotency_key).
+          headers: *aclHeaders
+          content: *aclError
+        '401': *aclUnauthenticated
+        '403': *aclForbidden
+        '404': *aclNotFound
+        '405': *aclMethod
+        '409':
+          description: Duplicate network or full policy (acl_conflict), divergent key reuse (idempotency_conflict) or unsupported listener (acl_unsupported).
+          headers: *aclHeaders
+          content: *aclError
+        '412':
+          description: Stale binding or revision, including a superseded replay. Read the policy again.
+          headers: *aclHeaders
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IpAclError'}
+              example: {code: stale_revision}
+        '413': *aclTooLarge
+        '428':
+          description: Missing If-Match.
+          headers: *aclHeaders
+          content: *aclError
+        '503': *aclUnavailable
+  /api/{server}/ip-acl/entries/{entry_id}:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+      - name: entry_id
+        in: path
+        required: true
+        schema: {$ref: '#/components/schemas/IpAclId'}
+        example: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+    delete:
+      tags: [IP access]
+      summary: Remove a single source entry
+      operationId: removeIpAclEntry
+      description: Requires operate. Send an empty body and poll the policy until the removal is applied.
+      security: *aclSecurity
+      parameters: *aclMutationHeaders
+      responses:
+        '200':
+          description: The entry has been removed and the relay has applied this revision.
+          headers: *aclHeaders
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IpAcl'}
+              example:
+                server_id: factory
+                binding_id: 11111111-1111-4111-8111-111111111111
+                listener_port: 8777
+                mode: allowlist
+                entries: []
+                desired_revision: 7
+                applied_revision: 7
+                status: applied
+        '202':
+          description: The change is durable. Application is pending or failed. Poll GET on the policy.
+          headers: *aclHeaders
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IpAcl'}
+        '400':
+          description: Invalid entry ID, body, precondition or idempotency key.
+          headers: *aclHeaders
+          content: *aclError
+        '401': *aclUnauthenticated
+        '403': *aclForbidden
+        '404': *aclNotFound
+        '405': *aclMethod
+        '409': &aclUnsupported
+          description: Divergent key reuse (idempotency_conflict) or unsupported listener (acl_unsupported).
+          headers: *aclHeaders
+          content: *aclError
+        '412': &aclStale
+          description: Stale binding or revision, including a superseded replay. Read the policy again.
+          headers: *aclHeaders
+          content: *aclError
+        '413': *aclTooLarge
+        '428': &aclMissingTag
+          description: Missing If-Match.
+          headers: *aclHeaders
+          content: *aclError
+        '503': *aclUnavailable
+  /api/{server}/ip-acl/mode:
+    parameters:
+      - $ref: '#/components/parameters/Server'
+    put:
+      tags: [IP access]
+      summary: Set the listener mode explicitly
+      operationId: setIpAclMode
+      description: |
+        Requires operate. Retain existing entries. An empty allowlist denies
+        game UDP. A same-mode request records the retry without incrementing
+        the desired revision. Management access remains independent.
+      security: *aclSecurity
+      parameters: *aclMutationHeaders
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [mode]
+              properties:
+                mode: {$ref: '#/components/schemas/IpAclMode'}
+            example: {mode: allowlist}
+      responses:
+        '200':
+          description: The selected mode is applied.
+          headers: *aclHeaders
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IpAcl'}
+        '202':
+          description: The desired mode is durable but relay application is pending or failed.
+          headers: *aclHeaders
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IpAcl'}
+              example:
+                server_id: factory
+                binding_id: 11111111-1111-4111-8111-111111111111
+                listener_port: 8777
+                mode: allowlist
+                entries: []
+                desired_revision: 7
+                applied_revision: null
+                status: failed
+        '400':
+          description: Invalid mode, body, precondition or idempotency key.
+          headers: *aclHeaders
+          content: *aclError
+        '401': *aclUnauthenticated
+        '403': *aclForbidden
+        '404': *aclNotFound
+        '405': *aclMethod
+        '409': *aclUnsupported
+        '412': *aclStale
+        '413': *aclTooLarge
+        '428': *aclMissingTag
+        '503': *aclUnavailable
   /api/{server}/operations/{id}:
     parameters:
       - $ref: '#/components/parameters/Server'
@@ -407,6 +689,20 @@ components:
         not:
           pattern: '[^!-~]'
       example: create-factory-001
+    IpAclIfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: |
+        Quote the last read binding_id and desired_revision separated by a colon.
+        The revision ranges from 1 through 9007199254740991 without leading zeroes.
+        For a lost response, retry with the identical key, precondition and request.
+        The router retains successful mutations for 24 hours per binding and
+        checks the authenticated actor. Never rebase an edit automatically.
+      schema:
+        type: string
+        pattern: '^"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}:[1-9][0-9]{0,15}"$(?!\s)'
+      example: '"11111111-1111-4111-8111-111111111111:6"'
   headers:
     ProvisioningOperationLocation:
       description: Relative lookup URI in the form `/api/{server}/operations/{id}`.
@@ -444,6 +740,105 @@ components:
     LifecycleConflict:
       description: The request conflicts with the current server state. Initial provisioning must succeed before ordinary start or stop operations.
   schemas:
+    IpAclId:
+      type: string
+      format: uuid
+      pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$(?!\s)'
+    IpAclMode:
+      type: string
+      enum: [open, allowlist]
+    IpAclExpiry:
+      type: [string, 'null']
+      format: date-time
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$(?!\s)'
+      description: UTC whole seconds. A new grant must expire in the future. Null is permanent.
+    IpAclAdd:
+      type: object
+      required: [cidr]
+      additionalProperties: false
+      properties:
+        cidr:
+          type: string
+          pattern: '^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?:/(?:[1-9]|[12][0-9]|3[0-2]))?$(?!\s)'
+        expires_at: {$ref: '#/components/schemas/IpAclExpiry'}
+    IpAclEntry:
+      type: object
+      required: [entry_id, cidr, expires_at]
+      additionalProperties: false
+      properties:
+        entry_id: {$ref: '#/components/schemas/IpAclId'}
+        cidr:
+          type: string
+          description: Canonical IPv4 network with masked host bits and explicit prefix.
+          pattern: '^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(?:[1-9]|[12][0-9]|3[0-2])$(?!\s)'
+        expires_at: {$ref: '#/components/schemas/IpAclExpiry'}
+    IpAcl:
+      type: object
+      required: [server_id, binding_id, listener_port, mode, entries, desired_revision, applied_revision, status]
+      additionalProperties: false
+      properties:
+        server_id: {$ref: '#/components/schemas/ProvisionedServerId'}
+        binding_id:
+          oneOf:
+            - $ref: '#/components/schemas/IpAclId'
+            - type: 'null'
+        listener_port: {type: integer, minimum: 1, maximum: 65535}
+        mode:
+          oneOf:
+            - $ref: '#/components/schemas/IpAclMode'
+            - type: 'null'
+        entries:
+          type: array
+          maxItems: 256
+          items: {$ref: '#/components/schemas/IpAclEntry'}
+        desired_revision: {type: [integer, 'null'], minimum: 1, maximum: 9007199254740991}
+        applied_revision:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 9007199254740991
+          description: Equal to desired_revision for applied. Null otherwise.
+        status: {type: string, enum: [applied, pending, failed, unsupported]}
+      oneOf:
+        - properties:
+            status: {const: unsupported}
+            binding_id: {type: 'null'}
+            mode: {type: 'null'}
+            entries: {maxItems: 0}
+            desired_revision: {type: 'null'}
+            applied_revision: {type: 'null'}
+        - properties:
+            status: {const: applied}
+            binding_id: {type: string}
+            mode: {type: string}
+            desired_revision: {type: integer}
+            applied_revision: {type: integer}
+        - properties:
+            status: {enum: [pending, failed]}
+            binding_id: {type: string}
+            mode: {type: string}
+            desired_revision: {type: integer}
+            applied_revision: {type: 'null'}
+    IpAclError:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code:
+          type: string
+          enum:
+            - invalid_acl_request
+            - invalid_idempotency_key
+            - unauthenticated
+            - forbidden
+            - not_found
+            - method_not_allowed
+            - acl_conflict
+            - idempotency_conflict
+            - acl_unsupported
+            - stale_revision
+            - payload_too_large
+            - precondition_required
+            - upstream_unavailable
     CallerGrants:
       type: object
       required: [actor, cluster_permissions, servers]

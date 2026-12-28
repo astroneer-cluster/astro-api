@@ -1,3 +1,4 @@
+mod acl;
 mod auth;
 mod checker;
 mod config;
@@ -174,6 +175,7 @@ pub async fn serve(config: &Path) -> Result<(), &'static str> {
             .transpose()?,
     });
     let routes = Router::new()
+        .merge(acl::routes())
         .route("/api/me", get(me).head(unsupported_method))
         .route(
             "/api/servers",
@@ -519,6 +521,12 @@ async fn action_method_not_allowed() -> ApiError {
 }
 
 enum ApiError {
+    InvalidAcl,
+    AclConflict,
+    AclUnsupported,
+    StaleRevision,
+    PreconditionRequired,
+    AclPayloadTooLarge,
     Unauthenticated,
     Forbidden,
     NotFound,
@@ -571,6 +579,14 @@ impl From<CheckerError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = match self {
+            Self::InvalidAcl => (StatusCode::BAD_REQUEST, "invalid_acl_request"),
+            Self::AclConflict => (StatusCode::CONFLICT, "acl_conflict"),
+            Self::AclUnsupported => (StatusCode::CONFLICT, "acl_unsupported"),
+            Self::StaleRevision => (StatusCode::PRECONDITION_FAILED, "stale_revision"),
+            Self::PreconditionRequired => {
+                (StatusCode::PRECONDITION_REQUIRED, "precondition_required")
+            }
+            Self::AclPayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
             Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),

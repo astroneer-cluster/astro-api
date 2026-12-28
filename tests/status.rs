@@ -29,6 +29,9 @@ use tokio_rustls::{
     },
 };
 
+#[path = "status/acl.rs"]
+mod acl;
+
 const VIEWER_TOKEN: &str = "viewer-fixture-token-00000000000000001";
 const OPERATOR_TOKEN: &str = "operator-fixture-token-00000000000001";
 const NO_GRANTS_TOKEN: &str = "no-grants-fixture-token-000000000000001";
@@ -96,6 +99,7 @@ async fn fixture() -> Fixture {
         "callers": [
             { "id": "viewer", "token_file": write("viewer", VIEWER_TOKEN), "permissions": { "factory": "view" } },
             { "id": "operator", "token_file": write("operator", &format!("{OPERATOR_TOKEN}\n")), "permissions": { "second": "operate" }, "cluster_permissions": ["servers:create"] },
+            { "id": "factory-operator", "token_file": write("factory-operator", acl::FACTORY_TOKEN), "permissions": { "factory": "operate" } },
             { "id": "no-grants", "token_file": write("no-grants", NO_GRANTS_TOKEN), "permissions": {} },
         ],
     });
@@ -603,6 +607,7 @@ struct MockChecker {
 
 #[derive(Clone, Copy)]
 enum Reply {
+    Acl(acl::Reply),
     Status,
     History,
     NoSave,
@@ -666,6 +671,12 @@ async fn mock_checker(
             let service = service_fn(move |request: Request<Incoming>| {
                 count.fetch_add(1, Ordering::Relaxed);
                 let headers = request.headers();
+                let (id, actor) =
+                    if router && request.uri().path().starts_with("/servers/factory/ip-acl") {
+                        ("factory", "factory-operator")
+                    } else {
+                        (id, actor)
+                    };
                 let valid = request.uri().query().is_none()
                     && !headers.contains_key("authorization")
                     && single_value(headers, "x-astro-actor", actor)
@@ -705,6 +716,9 @@ async fn mock_router_request(
     submissions: &AtomicUsize,
     reply: Reply,
 ) -> axum::response::Response {
+    if let Reply::Acl(reply) = reply {
+        return acl::mock(request, reply).await;
+    }
     let router_id = format!("router-{OPERATION_UUID}");
     let (status, state, reason) = match (request.method().as_str(), request.uri().path()) {
         ("POST", "/servers/second/start") => {
@@ -779,6 +793,7 @@ async fn mock_request(
 async fn mock_response(id: &str, reply: Reply) -> axum::response::Response {
     let mut status = status_body(id);
     match reply {
+        Reply::Acl(_) => panic!("ACL requests must not reach a checker"),
         Reply::Status => status["internal_only"] = json!("discard"),
         Reply::History => {
             status["fps_history"] = history();
