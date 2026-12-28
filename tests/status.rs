@@ -35,8 +35,17 @@ const NO_GRANTS_TOKEN: &str = "no-grants-fixture-token-000000000000001";
 const OPERATION_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
 const CONFLICT_OPERATION_ID: &str = "router-550e8400-e29b-41d4-a716-446655440001";
 
-#[tokio::test]
-async fn authenticates_and_routes_status_to_only_the_registered_checker() {
+struct Fixture {
+    _api: ChildProcess,
+    _directory: tempfile::TempDir,
+    api_address: std::net::SocketAddr,
+    client: reqwest::Client,
+    factory: MockChecker,
+    second: MockChecker,
+    router: MockChecker,
+}
+
+async fn fixture() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -119,9 +128,31 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .timeout(Duration::from_secs(7))
         .build()
         .unwrap();
+    Fixture {
+        _api: api,
+        _directory: directory,
+        api_address,
+        client,
+        factory,
+        second,
+        router,
+    }
+}
+
+#[tokio::test]
+async fn authenticates_and_routes_status_to_only_the_registered_checker() {
+    let fixture = fixture().await;
+    let Fixture {
+        api_address,
+        client,
+        factory,
+        second,
+        router,
+        ..
+    } = &fixture;
     let factory_status = format!("http://{api_address}/api/factory/status");
     let second_status = format!("http://{api_address}/api/second/status");
-    assert_caller_discovery(&client, &format!("http://{api_address}/api/me")).await;
+    assert_caller_discovery(client, &format!("http://{api_address}/api/me")).await;
     assert_eq!(factory.requests.load(Ordering::Relaxed), 0);
     assert_eq!(second.requests.load(Ordering::Relaxed), 0);
     assert_eq!(router.requests.load(Ordering::Relaxed), 0);
