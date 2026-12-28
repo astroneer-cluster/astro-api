@@ -10,6 +10,7 @@ Deploy the `astro-api` Pod in the `astro-router` namespace. User requests arrive
 | `POST /api/servers` | `astro-api` starts a provisioning operation through the Kubernetes API | Cluster-level `servers:create` |
 | `GET /api/{server}/status` · `/players` · `/saves` | The selected `astro-checker` read API | View the server |
 | `POST /api/{server}/start` · `/stop` | The `astro-router control` server lifecycle API | Operate the server |
+| `GET /api/{server}/ip-acl` · `POST /api/{server}/ip-acl/entries` · `DELETE /api/{server}/ip-acl/entries/{entry_id}` · `PUT /api/{server}/ip-acl/mode` | The `astro-router control` static UDP source policy API | Operate the server |
 | `POST /api/{server}/actions` | The selected `astro-checker` game command API | Operate the server |
 | `GET /api/{server}/operations/{id}` | Operation lookup in `astro-api`, the router controller, or the checker | Verify operation scope and apply the owner's read permission |
 
@@ -42,6 +43,72 @@ For `POST /api/{server}/start` and `POST /api/{server}/stop`, require an operate
 Verify that a successful router response has the expected server, action and canonical `router-<uuid>` operation ID. Return `202` for new or active work, `200` for a terminal replay, and a relative public `Location`. Send authorized router operation lookups with the full owner-prefixed ID to the control API. On lookup, verify both the returned server and operation ID. Apply current view permission and preserve the router's original-actor or joined-actor rule. Return `404` for an invalid, absent, unauthorized or foreign reference, `409` when the lifecycle transition conflicts with current work or maintenance, and `503` for an unavailable backend or malformed response. Expose only the documented fields and stable reason codes.
 
 A dynamic lifecycle operation that fails because a bound claim no longer matches its recorded ownership has the stable reason `resource_conflict`. Operation lookup returns the recorded failed operation with `200`.
+
+### Static UDP source policy
+
+This design for [#30](https://github.com/astroneer-cluster/astro-api/issues/30) depends on the [integrated contract](https://github.com/astroneer-cluster/astroneeer-cluster/issues/152) and [router control](https://github.com/astroneer-cluster/astro-router/issues/42). Publish the four routes and their OpenAPI schemas together after the router supports them. They manage the game listener even while the world is stopped. The player whitelist and HTTPS management permissions are independent.
+
+Authenticate exactly one bearer credential before resolving the path against the static registry. Require the selected server's `operate` grant for every request, including the address list. A dynamic registration or a preassigned grant alone cannot supply a static target. Reject query strings and public `X-Astro-Actor`, `X-Astro-Permission` or `X-Astro-Server-Id` headers. Send the verified actor, `operate` and the registered server ID in those headers over the lifecycle gateway's private mTLS connection. Use the same deadline, response limit and redirect, proxy and retry restrictions. Construct the internal path by replacing `/api/{server}` with `/servers/{server}` on the configured router origin. Forward only validated inputs. These routes require no checker, Kubernetes or game connection.
+
+| Method and suffix under `/api/{server}/ip-acl` | Request |
+| --- | --- |
+| `GET` | Empty body. Read the current policy and application status. |
+| `POST /entries` | JSON object with `cidr` and optional `expires_at`. |
+| `DELETE /entries/{entry_id}` | Empty body. Use a canonical lowercase hyphenated UUID from this server's list. |
+| `PUT /mode` | JSON object with `mode` equal to `open` or `allowlist`. |
+
+Use `application/json` with optional UTF-8 charset for JSON requests. Reject unknown or repeated fields and bodies over 4096 bytes. Accept four decimal IPv4 octets without leading zeros, optionally followed by a decimal prefix from 1 through 32 without leading zeros. A bare address means `/32`. Mask host bits and return canonical network CIDRs. Reject IPv6 and `/0`. Omit `expires_at` or use null for permanent access. Otherwise supply a future UTC RFC 3339 timestamp with whole seconds and a trailing `Z`. Router control checks expiry against its clock. Expired entries remain visible and count toward the limit of 256 unique CIDRs until removed.
+
+Each mutation requires one lifecycle-format `Idempotency-Key` and one strong `If-Match` value. Build the quoted value from the current response's `binding_id` and `desired_revision`, separated by a colon. Omit ETag because acknowledgement status can change independently. Reject wildcards, weak tags and multiple values. The binding is a canonical lowercase hyphenated UUID for the listener assignment. Revisions are positive integers through 9007199254740991. Use a new key for each new intent. For an ambiguous result, retry with the same key, precondition and request. Router control checks replay before applying the revision precondition or checking for expired or removed entries. It retains up to 512 accepted requests per binding for 24 hours, scoped to the actor and key. An exact replay of the normalized request returns the current status at its resulting revision without a second edit. A superseded result returns `412`. A different request using the same key returns `409`. A same-mode update records the request without advancing the revision.
+
+For example, add a source to the existing allowlist at revision 6.
+
+```http
+POST /api/factory/ip-acl/entries HTTP/1.1
+Host: astro.example.test
+Authorization: Bearer <token>
+Content-Type: application/json
+Idempotency-Key: fixture-add
+If-Match: "11111111-1111-4111-8111-111111111111:6"
+
+{"cidr":"203.0.113.7"}
+```
+
+An accepted change awaiting relay acknowledgement returns `202`.
+
+```json
+{
+  "server_id": "factory",
+  "binding_id": "11111111-1111-4111-8111-111111111111",
+  "listener_port": 8777,
+  "mode": "allowlist",
+  "entries": [
+    {"entry_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "cidr": "203.0.113.7/32", "expires_at": null}
+  ],
+  "desired_revision": 7,
+  "applied_revision": null,
+  "status": "pending"
+}
+```
+
+Return `200` for a successful read. For mutations return `200` only for `applied` and `202` for `pending` or `failed`. Poll the same GET route. Only `applied` with equal revisions confirms relay acknowledgement of the desired policy. Use null for `applied_revision` while pending or failed. An empty allowlist denies game UDP. For unsupported paths such as Playit or legacy listeners without managed policies, return `200` on GET with `status` set to `unsupported`, the registered listener port, empty entries and null binding, mode and revisions. Reject writes to those paths.
+
+Validate the router's status, server ID, listener port, binding, revisions, mode and entry list before returning the documented fields. Check that a mutation returns the requested binding and advances the precondition revision by one, allowing an unchanged revision for a same-mode update. Verify that an added CIDR and expiry are present, a removed entry is absent and a mode change matches the requested mode. Treat mismatched or malformed upstream results as unavailable. Use `Cache-Control: no-store` for every response. Keep source addresses, credentials, keys and raw upstream errors out of logs and metrics. Return errors as a JSON object containing only `code`.
+
+| HTTP status | Code and condition |
+| --- | --- |
+| `400` | `invalid_acl_request` for malformed input or `invalid_idempotency_key` for a missing, duplicate or invalid key. |
+| `401` | `unauthenticated` with a bearer challenge. |
+| `403` | `forbidden` for insufficient server grants. |
+| `404` | `not_found` for an unknown static server or missing entry. |
+| `405` | `method_not_allowed` with the route's allowed method. |
+| `409` | `idempotency_conflict` for a different request with a retained key, `acl_conflict` for duplicate CIDRs or a full list, or `acl_unsupported` for an unsupported write. |
+| `412` | `stale_revision` for an obsolete binding or revision, including a superseded replay. |
+| `413` | `payload_too_large` for an oversized body. |
+| `428` | `precondition_required` for a missing `If-Match`. |
+| `503` | `upstream_unavailable` for absent router configuration, unavailable storage, exhausted replay capacity, transport failure or invalid control responses. |
+
+Exercise all four paths against two static servers and an mTLS router fixture. Verify zero upstream calls for missing or duplicate credentials, viewer access, another server's operator, forged delegation and malformed inputs. Test normalized CIDRs, expired entries, stale and conflicting writes, lost responses, unsupported paths, and pending, failed and acknowledged policies. Verify a stopped game's policy remains editable and wrong-server, oversized and unavailable responses expose no policy data. Check the same request and response examples against the integrated fixture and OpenAPI schema.
 
 ### Configuration and status
 
