@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Astro API
-  version: 0.2.0
+  version: 0.3.0
   description: |
     Checker and lifecycle routes accept operator-provisioned bearer credentials.
     They select an upstream from the registered server ID and configured destination.
