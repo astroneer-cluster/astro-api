@@ -34,6 +34,7 @@ mod acl;
 
 const VIEWER_TOKEN: &str = "viewer-fixture-token-00000000000000001";
 const OPERATOR_TOKEN: &str = "operator-fixture-token-00000000000001";
+const AUDITOR_TOKEN: &str = "auditor-fixture-token-000000000000001";
 const NO_GRANTS_TOKEN: &str = "no-grants-fixture-token-000000000000001";
 const OPERATION_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
 const CONFLICT_OPERATION_ID: &str = "router-550e8400-e29b-41d4-a716-446655440001";
@@ -99,6 +100,7 @@ async fn fixture() -> Fixture {
         "callers": [
             { "id": "viewer", "token_file": write("viewer", VIEWER_TOKEN), "permissions": { "factory": "view" } },
             { "id": "operator", "token_file": write("operator", &format!("{OPERATOR_TOKEN}\n")), "permissions": { "second": "operate" }, "cluster_permissions": ["servers:create"] },
+            { "id": "auditor", "token_file": write("auditor", AUDITOR_TOKEN), "permissions": { "second": "view" } },
             { "id": "factory-operator", "token_file": write("factory-operator", acl::FACTORY_TOKEN), "permissions": { "factory": "operate" } },
             { "id": "no-grants", "token_file": write("no-grants", NO_GRANTS_TOKEN), "permissions": {} },
         ],
@@ -177,6 +179,7 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(response.headers()["www-authenticate"], "Bearer");
     assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(json_body(response).await, json!({"code":"unauthenticated"}));
     let response = client
         .get(&factory_status)
         .bearer_auth("invalid")
@@ -200,6 +203,7 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(response).await, json!({"code":"forbidden"}));
     let response = client
         .get(format!("http://{api_address}/api/unknown/status"))
         .bearer_auth(VIEWER_TOKEN)
@@ -207,6 +211,7 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(response).await, json!({"code":"not_found"}));
     for method in [reqwest::Method::HEAD, reqwest::Method::POST] {
         let response = client
             .request(method, &factory_status)
@@ -306,6 +311,7 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(denied).await, json!({"code":"forbidden"}));
     let invalid = submission(
         r#"{"type":"raw_command","command":"invalid"}"#,
         "save-request",
@@ -314,6 +320,7 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
     .await
     .unwrap();
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_body(invalid).await, json!({"code":"invalid_action"}));
     let missing_key = client
         .post(&second_actions)
         .bearer_auth(OPERATOR_TOKEN)
@@ -323,12 +330,20 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .await
         .unwrap();
     assert_eq!(missing_key.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(missing_key).await,
+        json!({"code":"invalid_idempotency_key"})
+    );
     let oversized = submission(valid_action, "save-request")
         .body(" ".repeat(4097))
         .send()
         .await
         .unwrap();
     assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        json_body(oversized).await,
+        json!({"code":"action_too_large"})
+    );
 
     let public_id = format!("checker-{OPERATION_UUID}");
     let public_path = format!("/api/second/operations/{public_id}");
@@ -352,6 +367,10 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
     .await
     .unwrap();
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json_body(conflict).await,
+        json!({"code":"idempotency_conflict"})
+    );
     let response = client
         .get(format!("http://{api_address}{public_path}"))
         .bearer_auth(OPERATOR_TOKEN)
@@ -380,8 +399,19 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_body(response).await, json!({"code":"not_found"}));
     }
     assert_eq!(second.requests.load(Ordering::Relaxed), second_count);
+    // A viewer of the same server still cannot read another actor's operation.
+    let foreign = client
+        .get(format!("{second_api}/operations/checker-{OPERATION_UUID}"))
+        .bearer_auth(AUDITOR_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    assert_eq!(json_body(foreign).await, json!({"code":"not_found"}));
+    assert_eq!(second.requests.load(Ordering::Relaxed), second_count + 1);
 
     for reply in [
         Reply::WrongServer,
@@ -401,6 +431,10 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_body(response).await,
+            json!({"code":"upstream_unavailable"})
+        );
         assert_eq!(second.requests.load(Ordering::Relaxed), previous_count + 1);
         let response = client
             .get(&factory_status)
@@ -440,12 +474,17 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(denied).await, json!({"code":"forbidden"}));
     let invalid = lifecycle("start", "start-once")
         .body("{}")
         .send()
         .await
         .unwrap();
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(invalid).await,
+        json!({"code":"invalid_lifecycle_request"})
+    );
     assert_eq!(router.requests.load(Ordering::Relaxed), 0);
 
     let router_id = format!("router-{OPERATION_UUID}");
@@ -464,6 +503,10 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
     }
     let response = lifecycle("stop", "stop-once").send().await.unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json_body(response).await,
+        json!({"code":"lifecycle_conflict"})
+    );
     let lookup = client
         .get(format!("http://{api_address}{router_path}"))
         .bearer_auth(OPERATOR_TOKEN)
@@ -487,6 +530,9 @@ async fn authenticates_and_routes_status_to_only_the_registered_checker() {
         json_body(conflict).await,
         json!({"server_id":"second", "operation_id":CONFLICT_OPERATION_ID, "action":"start", "state":"failed", "reason":"resource_conflict"})
     );
+    let stop = lifecycle("stop", "stop-ok").send().await.unwrap();
+    assert_eq!(stop.status(), StatusCode::ACCEPTED);
+    assert_eq!(json_body(stop).await["action"], "stop");
     router.reply.send(Reply::WrongServer).unwrap();
     let response = lifecycle("start", "start-once").send().await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -565,12 +611,39 @@ async fn assert_caller_discovery(client: &reqwest::Client, url: &str) {
 async fn assert_status(response: reqwest::Response, id: &str) {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["cache-control"], "no-store");
-    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-    assert_eq!(body, status_body(id));
+    assert_eq!(json_body(response).await, status_body(id));
 }
 
 async fn json_body(response: reqwest::Response) -> Value {
-    serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
+    let path = response.url().path().to_owned();
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    if let Some(report) = std::env::var_os("ASTRO_API_CONTRACT_REPORT") {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        static WRITER: Mutex<()> = Mutex::new(());
+        let _guard = WRITER.lock().unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(report).unwrap();
+        let headers: std::collections::BTreeMap<_, _> = headers
+            .iter()
+            .filter(|(name, _)| {
+                matches!(
+                    name.as_str(),
+                    "cache-control" | "www-authenticate" | "location" | "allow" | "content-type"
+                )
+            })
+            .map(|(name, value)| (name.as_str(), value.to_str().unwrap()))
+            .collect();
+        writeln!(
+            file,
+            "{}",
+            json!({"path":path,"status":status,"headers":headers,"body":body})
+        )
+        .unwrap();
+    }
+    body
 }
 
 fn status_body(id: &str) -> Value {
@@ -682,6 +755,13 @@ async fn mock_checker(
                     && single_value(headers, "x-astro-actor", actor)
                     && single_value(headers, "x-astro-permission", permission)
                     && single_value(headers, "x-astro-server-id", id);
+                let foreign = !router
+                    && id == "second"
+                    && request.uri().path().starts_with("/operations/")
+                    && !headers.contains_key("authorization")
+                    && single_value(headers, "x-astro-actor", "auditor")
+                    && single_value(headers, "x-astro-permission", "view")
+                    && single_value(headers, "x-astro-server-id", id);
                 let reply = *replies.borrow();
                 let submissions = submissions.clone();
                 async move {
@@ -691,6 +771,8 @@ async fn mock_checker(
                         } else {
                             mock_request(id, reply, request, &submissions).await
                         }
+                    } else if foreign {
+                        StatusCode::NOT_FOUND.into_response()
                     } else {
                         StatusCode::FORBIDDEN.into_response()
                     };
@@ -743,6 +825,14 @@ async fn mock_router_request(
             if single_value(request.headers(), "idempotency-key", "stop-once") =>
         {
             return StatusCode::CONFLICT.into_response();
+        }
+        ("POST", "/servers/second/stop")
+            if single_value(request.headers(), "idempotency-key", "stop-ok") =>
+        {
+            return (StatusCode::ACCEPTED, Json(json!({
+                "server_id":"second", "operation_id":"router-550e8400-e29b-41d4-a716-446655440002",
+                "action":"stop", "state":"queued", "reason":null
+            }))).into_response();
         }
         ("GET", path) if path == format!("/operations/{router_id}") => {
             (StatusCode::OK, "succeeded", json!("ready"))
