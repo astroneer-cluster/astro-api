@@ -18,6 +18,16 @@ The public operation ID is an owner prefix and a canonical lowercase UUID. The p
 
 Distinguish `401` for unauthenticated requests, `403` for denied access, `404` for unregistered servers or operations, and `503` for upstream failures. Start and stop on a dynamically provisioned server return `404` when the caller has no grant for it. Validate the target server ID, allowed HTTP method, and path. Accept upstream URLs and Compose paths only from configuration. Verify the identity and permissions of internal checker callers as well.
 
+### Public compatibility for 1.x
+
+The [v0.3.0 OpenAPI document](https://github.com/astroneer-cluster/astro-api/blob/v0.3.0/docs/openapi.yaml) is the starting point for the 1.x static management contract. The [current schema](openapi.yaml) makes existing response headers and error bodies explicit. For each documented method and path, keep the bearer requirement, grants, accepted inputs, response codes, field types, nullability, required fields and operation ID prefixes. Use `Cache-Control: no-store` on every response and `WWW-Authenticate: Bearer` on 401. Errors return only a JSON `code`. New and replayed submissions use a relative `Location` for the same server and operation. Lookups return 200 even for failed operations. A foreign operation remains indistinguishable from a missing operation.
+
+The 1.x contract covers caller discovery, static server status, players, saves, actions, lifecycle, checker and router operation lookups, and all four static UDP policy routes. The optional provisioning intake, `api-` operation results, dynamic server lifecycle and provisioning workers remain experimental. Keep the existing discovery fields, including preassigned grants and `cluster_permissions`, even with intake disabled. Private service routes and the checker's Unix socket have separate contracts.
+
+[astroctl](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/cli/src/contract.ts) and management clients can ignore new optional fields on open response objects. Older checker responses may omit `fps_history` and `last_saved_at`. Keep strict [policy objects](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/cli/src/acl-policy.ts), caller discovery and error objects closed. Before changing one of these, coordinate with the cluster owner, publish a versioned opt-in contract alongside the old one, test both client generations and document migration before retiring the old contract in a major version.
+
+Run `python3 tests/openapi.py` with PyYAML, jsonschema and Rust installed in a checkout containing the v0.3.0 commit. CI compares the documented routes and shapes with that baseline and checks real API responses from the local mTLS fixtures against the current schemas. The regression examples reject a missing route, changed permission, removed field and newly required field, and accept a new optional field on an open object. The checks use synthetic credentials and no live cluster.
+
 ### Authenticated caller discovery
 
 Use `GET /api/me` over the management HTTPS ingress to verify an operator-provisioned bearer credential. The gateway authenticates exactly one `Authorization` header and derives the response from the verified caller. Caller-provided identity, permission and target headers have no effect.

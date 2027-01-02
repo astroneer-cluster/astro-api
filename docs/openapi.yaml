@@ -32,6 +32,7 @@ paths:
       tags: [Authentication]
       summary: Get the authenticated caller and grants
       operationId: getCaller
+      x-astro-grant: authenticated
       description: |
         Verify the caller's bearer credential using the gateway's local configuration.
         Server grants include preassignments. Query a server route for registration
@@ -41,8 +42,9 @@ paths:
       responses:
         '200':
           description: The actor and grants associated with the credential.
-          headers:
+          headers: &noStore
             Cache-Control:
+              required: true
               schema: {type: string, const: no-store}
           content:
             application/json:
@@ -54,10 +56,12 @@ paths:
                 servers: {factory: operate, second: view}
         '401':
           description: Missing, invalid or duplicate bearer credential.
-          headers:
+          headers: &bearerChallenge
             WWW-Authenticate:
+              required: true
               schema: {type: string, const: Bearer}
             Cache-Control:
+              required: true
               schema: {type: string, const: no-store}
           content:
             application/json:
@@ -138,6 +142,7 @@ paths:
       tags: [Server reads]
       summary: Get server status
       operationId: getServerStatus
+      x-astro-grant: view
       description: >-
         Requires per-server view permission. Reads status from the selected checker
         for a static server or a live dynamic registration with prepared resources.
@@ -146,36 +151,35 @@ paths:
       responses:
         '200':
           description: Current server status.
-          headers:
-            Cache-Control:
-              schema: {type: string, const: no-store}
+          headers: *noStore
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Status'
         '401':
           description: Missing or invalid operator credential.
-          headers:
-            WWW-Authenticate:
-              schema: {type: string, const: Bearer}
-          content:
+          headers: *bearerChallenge
+          content: &statusError
             application/json:
               schema:
                 $ref: '#/components/schemas/StatusError'
         '403':
           description: The verified caller has no grant for the registered server.
+          headers: *noStore
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/StatusError'
         '404':
           description: The requested server is not registered.
+          headers: *noStore
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/StatusError'
         '503':
           description: The registry or checker is unavailable, the response is invalid, or provisioning has yet to prepare the workload.
+          headers: *noStore
           content:
             application/json:
               schema:
@@ -187,12 +191,14 @@ paths:
       tags: [Server reads]
       summary: List connected players
       operationId: listServerPlayers
+      x-astro-grant: view
       description: Requires per-server view permission. Reads the current session from the selected checker.
       security:
         - OperatorBearer: []
       responses:
         '200':
           description: Players in the current session.
+          headers: *noStore
           content:
             application/json:
               schema:
@@ -212,12 +218,14 @@ paths:
       tags: [Server reads]
       summary: List saves
       operationId: listServerSaves
+      x-astro-grant: view
       description: Requires per-server view permission. Reads the save list from the selected checker.
       security:
         - OperatorBearer: []
       responses:
         '200':
           description: The server's save list.
+          headers: *noStore
           content:
             application/json:
               schema:
@@ -237,6 +245,7 @@ paths:
       tags: [Lifecycle]
       summary: Start a server
       operationId: startServer
+      x-astro-grant: operate
       description: |
         Starts the registered workload through router control. Requires the server's operate grant and an empty body.
       security:
@@ -250,6 +259,8 @@ paths:
           $ref: '#/components/responses/LifecycleReplay'
         '400':
           description: The idempotency key is invalid or the request body is not empty.
+          headers: *noStore
+          content: *statusError
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
@@ -267,6 +278,7 @@ paths:
       tags: [Lifecycle]
       summary: Stop a server
       operationId: stopServer
+      x-astro-grant: operate
       description: |
         Stops the workload through router control and retains persistent storage. Requires the server's operate grant and an empty body.
       security:
@@ -280,6 +292,8 @@ paths:
           $ref: '#/components/responses/LifecycleReplay'
         '400':
           description: The idempotency key is invalid or the request body is not empty.
+          headers: *noStore
+          content: *statusError
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
@@ -297,6 +311,7 @@ paths:
       tags: [RCON actions]
       summary: Submit a game action
       operationId: submitServerAction
+      x-astro-grant: operate
       description: |
         Requires the server's operate grant. The body is limited to 4096 bytes.
         A dynamic server must have completed provisioning successfully.
@@ -318,6 +333,9 @@ paths:
         '202':
           description: A new game action was accepted.
           headers: &checkerLocation
+            Cache-Control:
+              required: true
+              schema: {type: string, const: no-store}
             Location:
               description: Relative canonical public operation URL.
               required: true
@@ -332,6 +350,8 @@ paths:
           content: *checkerSubmission
         '400':
           description: The action or idempotency key is invalid.
+          headers: *noStore
+          content: *statusError
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
@@ -340,8 +360,12 @@ paths:
           $ref: '#/components/responses/ServerNotFound'
         '409':
           description: The request key already identifies a different action or provisioning of the dynamic server is incomplete.
+          headers: *noStore
+          content: *statusError
         '413':
           description: The action is larger than 4096 bytes.
+          headers: *noStore
+          content: *statusError
         '503':
           $ref: '#/components/responses/UpstreamUnavailable'
   /api/{server}/ip-acl:
@@ -351,6 +375,7 @@ paths:
       tags: [IP access]
       summary: Read the desired source policy and relay acknowledgement
       operationId: getIpAcl
+      x-astro-grant: operate
       description: |
         Requires operate on the selected static server even when the game is
         stopped. The list includes expired entries. A rewritten or legacy path
@@ -363,6 +388,7 @@ paths:
           description: Current view. Only applied confirms relay acknowledgement.
           headers: &aclHeaders
             Cache-Control:
+              required: true
               schema: {type: string, const: no-store}
           content:
             application/json:
@@ -401,8 +427,10 @@ paths:
           description: Missing, invalid or duplicate credential.
           headers:
             Cache-Control:
+              required: true
               schema: {type: string, const: no-store}
             WWW-Authenticate:
+              required: true
               schema: {type: string, const: Bearer}
           content: *aclError
         '403': &aclForbidden
@@ -417,8 +445,10 @@ paths:
           description: Unsupported method. Allow gives the required method.
           headers:
             Cache-Control:
+              required: true
               schema: {type: string, const: no-store}
             Allow:
+              required: true
               schema: {type: string, enum: [GET, POST, DELETE, PUT]}
           content: *aclError
         '413': &aclTooLarge
@@ -436,6 +466,7 @@ paths:
       tags: [IP access]
       summary: Add an IPv4 address or network
       operationId: addIpAclEntry
+      x-astro-grant: operate
       description: |
         Requires operate on this static server. A bare address means /32.
         Host bits are masked. Distinct networks may overlap. Expired entries
@@ -517,6 +548,7 @@ paths:
       tags: [IP access]
       summary: Remove a single source entry
       operationId: removeIpAclEntry
+      x-astro-grant: operate
       description: Requires operate. Send an empty body and poll the policy until the removal is applied.
       security: *aclSecurity
       parameters: *aclMutationHeaders
@@ -571,6 +603,7 @@ paths:
       tags: [IP access]
       summary: Set the listener mode explicitly
       operationId: setIpAclMode
+      x-astro-grant: operate
       description: |
         Requires operate. Retain existing entries. An empty allowlist denies
         game UDP. A same-mode request records the retry without incrementing
@@ -637,6 +670,7 @@ paths:
       tags: [Operations]
       summary: Get an operation
       operationId: getServerOperation
+      x-astro-grant: view-and-owner
       description: |
         Resolve one owner using the prefix and server. Operations require current
         view permission and the submitting actor. Router lifecycle also permits
@@ -649,6 +683,7 @@ paths:
       responses:
         '200':
           description: Current checker, router, or provisioning operation.
+          headers: *noStore
           content:
             application/json:
               schema:
@@ -660,6 +695,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '404':
           description: The reference is invalid, unavailable to this caller, or names a disabled owner.
+          headers: *noStore
+          content: *statusError
         '503':
           $ref: '#/components/responses/UpstreamUnavailable'
 components:
@@ -715,6 +752,9 @@ components:
     LifecycleAccepted:
       description: New or active lifecycle operation.
       headers: &lifecycleLocation
+        Cache-Control:
+          required: true
+          schema: {type: string, const: no-store}
         Location:
           description: Relative canonical public operation URL.
           required: true
@@ -729,16 +769,28 @@ components:
       content: *lifecycleOperation
     Unauthenticated:
       description: A verified caller identity is required.
+      headers: *bearerChallenge
+      content: *statusError
     ReadForbidden:
       description: The caller lacks the required read permission.
+      headers: *noStore
+      content: *statusError
     WriteForbidden:
       description: The caller lacks the required permission.
+      headers: *noStore
+      content: *statusError
     ServerNotFound:
       description: The requested server is not registered.
+      headers: *noStore
+      content: *statusError
     UpstreamUnavailable:
       description: The service is temporarily unable to fulfill the request.
+      headers: *noStore
+      content: *statusError
     LifecycleConflict:
       description: The request conflicts with the current server state. Initial provisioning must succeed before ordinary start or stop operations.
+      headers: *noStore
+      content: *statusError
   schemas:
     IpAclId:
       type: string
@@ -1038,6 +1090,7 @@ components:
     StatusError:
       type: object
       required: [code]
+      additionalProperties: false
       properties:
         code:
           type: string
