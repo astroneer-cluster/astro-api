@@ -1,12 +1,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fmt, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
 
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, MapAccess, Visitor},
+};
 
 use crate::domain::{
     Caller, Permission, provisioning::PROVISIONER_ACTOR, reservations::SlotPool, valid_caller_id,
@@ -70,9 +73,36 @@ struct ServerConfig {
 struct CallerConfig {
     id: String,
     token_file: PathBuf,
+    #[serde(deserialize_with = "read_permissions")]
     permissions: BTreeMap<String, Permission>,
     #[serde(default)]
     cluster_permissions: Vec<ClusterPermission>,
+}
+
+fn read_permissions<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Permission>, D::Error> {
+    struct Permissions;
+
+    impl<'de> Visitor<'de> for Permissions {
+        type Value = BTreeMap<String, Permission>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object with one grant per server ID")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut permissions = BTreeMap::new();
+            while let Some((server, grant)) = map.next_entry()? {
+                if permissions.insert(server, grant).is_some() {
+                    return Err(M::Error::custom("duplicate server grant"));
+                }
+            }
+            Ok(permissions)
+        }
+    }
+
+    deserializer.deserialize_map(Permissions)
 }
 
 #[derive(Deserialize)]
@@ -246,6 +276,55 @@ fn https_origin(value: &str) -> Option<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TOKEN: &str = "viewer-fixture-token-00000000000000001";
+
+    fn write_config(directory: &Path, grants: &str) -> PathBuf {
+        let config = directory.join("config.json");
+        let token = directory.join("token");
+        fs::write(&token, TOKEN).unwrap();
+        // Keep the permissions object as raw JSON so duplicate keys reach the parser.
+        let input = format!(
+            r#"{{
+                "listen":"127.0.0.1:0",
+                "checker_tls":{{"ca_file":"/ca","cert_file":"/cert","key_file":"/key"}},
+                "provisioning":{{"template_revision":"approved-v1"}},
+                "servers":[{{"id":"factory","checker_url":"https://factory.example"}}],
+                "callers":[{{"id":"viewer","token_file":{},"permissions":{grants}}}]
+            }}"#,
+            serde_json::to_string(&token).unwrap()
+        );
+        fs::write(&config, input).unwrap();
+        config
+    }
+
+    #[tokio::test]
+    async fn duplicate_grants_fail_before_startup_without_echoing_input() {
+        let directory = tempfile::tempdir().unwrap();
+        for grants in [
+            r#"{"factory":"view","factory":"view"}"#,
+            r#"{"factory":"view","factory":"operate"}"#,
+            r#"{"factory":"operate","factory":"view"}"#,
+            r#"{"factory":"view","\u0066actory":"operate"}"#,
+            r#"{"future":"operate","future":"operate"}"#,
+        ] {
+            let config = write_config(directory.path(), grants);
+            assert_eq!(crate::serve(&config).await, Err("invalid configuration"));
+        }
+    }
+
+    #[test]
+    fn preserves_distinct_static_and_preassigned_grants() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = write_config(directory.path(), r#"{"factory":"view","future":"operate"}"#);
+        let settings = Settings::load(&config).unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+        let caller = settings.credentials.authenticate(&headers).unwrap();
+        assert_eq!(caller.permissions["factory"].as_str(), "view");
+        assert_eq!(caller.permissions["future"].as_str(), "operate");
+        assert!(!settings.registry.contains_key("future"));
+    }
 
     #[test]
     fn reservation_worker_is_disabled_unless_explicitly_selected() {
